@@ -578,6 +578,7 @@ def test_end_to_end_dry_run_all_four_suites_and_json_output(tmp_path: Path):
         "document_qa",
         "throughput_and_latency",
         "intrinsic_zero_regex",
+        "neocortex_ablation",
     }
     intr = report["suites"]["intrinsic_zero_regex"]
     assert intr["salience_mode"] == "intrinsic"

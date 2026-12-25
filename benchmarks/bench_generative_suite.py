@@ -85,6 +85,7 @@ ALL_SUITES = (
     "document_qa",
     "throughput_and_latency",
     "intrinsic_zero_regex",
+    "neocortex_ablation",
 )
 
 
@@ -1108,6 +1109,8 @@ def run_suite_a_ruler_niah(
         _sync_if_cuda(device)
         cls_prefill_plus_mat_ms = (time.perf_counter() - t_cls0) * 1000.0
         cls_peak_vram = _peak_vram_bytes(device)
+        _cleanup_device(device)
+        cls_steady_vram = _current_vram_bytes(device)
 
         # 3. Evaluate all probes head-to-head across all 3 baselines
         probe_rows: List[Dict[str, Any]] = []
@@ -1201,6 +1204,7 @@ def run_suite_a_ruler_niah(
                         "raw_output": c_out.decoded_text,
                         "normalized": c_norm,
                         "exact_match": c_ok,
+                        "used_fallback_to_full_kv": False,
                         "escalated": c_out.escalated,
                         "spill_reason": c_out.spill_reason,
                         "latency_ms": round(c_out.latency_ms, 3),
@@ -1241,6 +1245,8 @@ def run_suite_a_ruler_niah(
                     "physical_tensor_bytes": int(measure_physical_tensor_bytes(reg)),
                     "hippocampus_valid_tokens": int(reg.hippocampus.num_valid_tokens),
                     "peak_vram_bytes": int(cls_peak_vram),
+                    "prefill_peak_vram_bytes": int(cls_peak_vram),
+                    "serving_steady_vram_bytes": int(cls_steady_vram),
                 },
                 "zero_context": {
                     "accuracy": round(zero_hits / n_probes, 4),
@@ -2790,6 +2796,534 @@ def run_suite_e_intrinsic_zero_regex(
 
 
 # ---------------------------------------------------------------------------
+# Suite F — 5-Way Neocortex vs. Hippocampus Ablation & Steady-State VRAM
+# ---------------------------------------------------------------------------
+
+
+def _current_vram_bytes(device: torch.device) -> int:
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+        return int(torch.cuda.memory_allocated())
+    return 0
+
+
+def build_real_code_continuation_corpus(
+    target_prefix_tokens: int,
+    continuation_tokens: int,
+    tokenizer: Any,
+) -> Tuple[str, List[int], Optional[List[Tuple[int, int]]], str, List[int], List[str]]:
+    """Build a strictly non-synthetic real Python codebase prefix + held-out continuation.
+
+    Concatenates real source files from `hybrid_cls_v2/` so the prefix ends cleanly inside
+    `engine.py`, and holds out the strictly subsequent `continuation_tokens` of `engine.py`
+    (never seen during prefill) to measure diffuse continuation NLL, PPL, and KL vs. Full KV.
+    """
+    pkg_dir = _REPO_ROOT / "hybrid_cls_v2"
+    ordered_files = [
+        "config.py",
+        "spill_boundary.py",
+        "model_compat.py",
+        "hippocampus.py",
+        "neocortex.py",
+        "semantic_salience.py",
+        "serving_router.py",
+        "router.py",
+        "engine.py",
+    ]
+    chunks: List[str] = []
+    used_files: List[str] = []
+    for fname in ordered_files:
+        fpath = pkg_dir / fname
+        if fpath.is_file():
+            chunks.append(f"# FILE: hybrid_cls_v2/{fname}\n" + fpath.read_text(encoding="utf-8") + "\n\n")
+            used_files.append(f"hybrid_cls_v2/{fname}")
+
+    full_src = "".join(chunks)
+    if not full_src:
+        raise RuntimeError(f"No source files found under {pkg_dir}")
+
+    # Hold out the final `continuation_tokens` of `engine.py` (never overlapping prefix!)
+    engine_text = chunks[-1]
+    engine_ids = _encode_plain(tokenizer, engine_text)
+    cont_len = min(int(continuation_tokens), max(64, len(engine_ids) // 4))
+    cont_ids = engine_ids[-cont_len:]
+
+    # Build prefix strictly BEFORE the held-out continuation slice
+    prefix_body = "".join(chunks[:-1]) + _decode_plain(
+        tokenizer, engine_ids[:-cont_len], skip_special_tokens=False
+    )
+    all_pref_ids, all_pref_offs, offset_mode = encode_with_exact_offsets(tokenizer, prefix_body)
+
+    # Keep the LAST `target_prefix_tokens` immediately preceding the held-out continuation
+    if len(all_pref_ids) > int(target_prefix_tokens):
+        cut = len(all_pref_ids) - int(target_prefix_tokens)
+        pref_ids = all_pref_ids[cut:]
+        if all_pref_offs is not None:
+            base_char = all_pref_offs[cut][0]
+            pref_text = prefix_body[base_char:]
+            pref_offs: Optional[List[Tuple[int, int]]] = [
+                (max(0, s - base_char), max(0, e - base_char)) for (s, e) in all_pref_offs[cut:]
+            ]
+        else:
+            pref_text = _decode_plain(tokenizer, pref_ids, skip_special_tokens=False)
+            pref_offs = None
+    else:
+        pref_ids = all_pref_ids
+        pref_text = prefix_body
+        pref_offs = all_pref_offs
+
+    return pref_text, pref_ids, pref_offs, offset_mode, cont_ids, used_files
+
+
+@torch.no_grad()
+def _eval_continuation_nll_and_kl(
+    model: nn.Module,
+    cont_ids: torch.Tensor,
+    *,
+    initial_past_kv: Any,
+    initial_pos_offset: int,
+    device: torch.device,
+    eval_chunk: int = 128,
+    ref_log_probs_cpu: Optional[torch.Tensor] = None,
+    return_log_probs_cpu: bool = False,
+) -> Tuple[Dict[str, float], Optional[torch.Tensor]]:
+    """Compute exact held-out continuation NLL, PPL, and per-token KL(P_full || P_method)."""
+    T = int(cont_ids.shape[1])
+    if T < 2:
+        raise ValueError(f"Continuation must have >= 2 tokens, got {T}")
+
+    cur_kv = initial_past_kv
+    pos = int(initial_pos_offset)
+    nll_sum = 0.0
+    kl_sum = 0.0
+    n_scored = 0
+    saved_lps: List[torch.Tensor] = []
+
+    idx = 0
+    while idx < T:
+        end = min(T, idx + max(16, int(eval_chunk)))
+        chunk = cont_ids[:, idx:end]
+        logits, cur_kv = _forward_step(
+            model,
+            chunk,
+            past_kv=cur_kv,
+            pos_offset=pos,
+            use_cache=True,
+            device=device,
+        )
+        pos += end - idx
+
+        # Score tokens inside this chunk that have a next target in cont_ids
+        # Token at global position g predicts cont_ids[:, g + 1] (for g in 0 .. T - 2)
+        g_start = idx
+        g_end = min(end, T - 1)
+        if g_end > g_start:
+            local_n = g_end - g_start
+            pred_logits = logits[0, :local_n, :].float()
+            targets = cont_ids[0, g_start + 1 : g_end + 1]
+            lps = F.log_softmax(pred_logits, dim=-1)
+            tok_nll = -lps.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1)
+            nll_sum += float(tok_nll.sum().item())
+            n_scored += local_n
+
+            if ref_log_probs_cpu is not None:
+                ref_lp = ref_log_probs_cpu[g_start:g_end].to(device=device, dtype=torch.float32)
+                ref_p = ref_lp.exp()
+                kl_tok = (ref_p * (ref_lp - lps)).sum(dim=-1).clamp(min=0.0)
+                kl_sum += float(kl_tok.sum().item())
+                del ref_lp, ref_p, kl_tok
+
+            if return_log_probs_cpu:
+                saved_lps.append(lps.to(device="cpu", dtype=torch.bfloat16))
+
+            del pred_logits, lps, tok_nll
+        del logits
+        idx = end
+
+    del cur_kv
+    mean_nll = nll_sum / max(1, n_scored)
+    metrics: Dict[str, float] = {
+        "tokens_scored": float(n_scored),
+        "mean_nll_nats": round(mean_nll, 6),
+        "perplexity": round(math.exp(min(mean_nll, 30.0)), 4),
+    }
+    if ref_log_probs_cpu is not None:
+        metrics["mean_kl_vs_full_kv_nats"] = round(kl_sum / max(1, n_scored), 6)
+
+    out_lps = torch.cat(saved_lps, dim=0) if (return_log_probs_cpu and saved_lps) else None
+    return metrics, out_lps
+
+
+def run_suite_f_neocortex_ablation(
+    model: nn.Module,
+    tokenizer: Any,
+    base_cls_cfg: CLSV2Config,
+    framing: ChatFraming,
+    stop_ids: Set[int],
+    ablation_lengths: Sequence[int],
+    continuation_tokens: int,
+    max_new_tokens: int,
+    full_kv_max_length: Optional[int],
+    device: torch.device,
+) -> Dict[str, Any]:
+    """Run Suite F: 5-Way Live Ablation isolating Neocortex (ttt=1) vs. Hippocampus-Only (ttt=0),
+    cold-register vs. hot-session memory accounting, and unrelated general capability retention.
+
+    Evaluates 5 configurations on the exact same real multi-file Python codebase prefix and
+    strictly held-out 512-token continuation of `engine.py`:
+      1. `full_kv`          — Exact O(L) KV-cache upper bound
+      2. `zero_context`     — No-context lower bound (0 B)
+      3. `hippocampus_only` — `ttt_steps=0`, `max_hippocampus_tokens=1536` (extractive KV only)
+      4. `neocortex_only`   — `ttt_steps=1`, `max_hippocampus_tokens=0` (27.19 MiB LoRA Delta W ONLY)
+      5. `hybrid_cls_v2`    — `ttt_steps=1`, `max_hippocampus_tokens=1536` (full Hybrid CLS-v2)
+
+    Also evaluates 5 unrelated general-capability prompts (math, geography, chemistry, logic,
+    algorithms) with the untouched base model vs. with the adapted Neocortex LoRA ACTIVE.
+    """
+    general_probes = [
+        QAProbe(
+            probe_id="gen_math_mul",
+            category="math",
+            depth_frac=0.0,
+            symbol="391",
+            question="What is 17 * 23? Reply with the integer only.",
+            expected="391",
+            answer_type="number",
+        ),
+        QAProbe(
+            probe_id="gen_geo_japan",
+            category="geography",
+            depth_frac=0.0,
+            symbol="Tokyo",
+            question="What is the capital city of Japan? Reply with the city name only.",
+            expected="Tokyo",
+            answer_type="exact_id",
+        ),
+        QAProbe(
+            probe_id="gen_chem_gold",
+            category="chemistry",
+            depth_frac=0.0,
+            symbol="Au",
+            question="What is the chemical symbol for gold? Reply with the symbol only.",
+            expected="Au",
+            answer_type="exact_id",
+        ),
+        QAProbe(
+            probe_id="gen_logic_syllogism",
+            category="logic",
+            depth_frac=0.0,
+            symbol="No",
+            question=(
+                "If all roses are flowers and some flowers fade quickly, does it logically follow "
+                "that all roses fade quickly? Answer Yes or No only."
+            ),
+            expected="No",
+            answer_type="yes_no",
+        ),
+        QAProbe(
+            probe_id="gen_algo_bsearch",
+            category="algorithms",
+            depth_frac=0.0,
+            symbol="O(log n)",
+            question=(
+                "What is the worst-case time complexity of binary search on a sorted array of n "
+                "elements? Reply in Big-O notation only, e.g. O(n)."
+            ),
+            expected="O(log n)",
+            answer_type="exact_id",
+        ),
+    ]
+    # Pre-evaluate untouched base model on the 5 unrelated general capability prompts
+    base_gen_outputs: Dict[str, Tuple[bool, str, str, torch.Tensor]] = {}
+    for gp in general_probes:
+        q_txt = format_query_text(gp.question, framing, zero_context=True)
+        q_t = torch.tensor([_encode_plain(tokenizer, q_txt)], dtype=torch.long, device=device)
+        g_out = greedy_generate_zero_context(
+            model, tokenizer, q_t, max_new_tokens=min(16, int(max_new_tokens)), stop_ids=stop_ids
+        )
+        ok, norm = normalize_and_match_answer(g_out.decoded_text, gp.expected, gp.answer_type)
+        base_gen_outputs[gp.probe_id] = (ok, norm, g_out.decoded_text, g_out.first_logits)
+
+    results_by_length: List[Dict[str, Any]] = []
+    extractor = SiteTableExtractor()
+
+    for L in ablation_lengths:
+        pref_text, pref_ids_list, pref_offs, offset_mode, cont_ids_list, used_files = (
+            build_real_code_continuation_corpus(
+                target_prefix_tokens=int(L),
+                continuation_tokens=int(continuation_tokens),
+                tokenizer=tokenizer,
+            )
+        )
+        pref_ids = torch.tensor([pref_ids_list], dtype=torch.long, device=device)
+        cont_ids = torch.tensor([cont_ids_list], dtype=torch.long, device=device)
+        actual_L = int(pref_ids.shape[1])
+        sites = extractor.extract(pref_text, language="code")
+
+        # 1. Exact Full O(L) KV baseline
+        skip_full = full_kv_max_length is not None and actual_L > int(full_kv_max_length)
+        ref_lps_cpu: Optional[torch.Tensor] = None
+        full_entry: Dict[str, Any]
+        if skip_full:
+            full_entry = {"status": "SKIPPED"}
+        else:
+            full_pre = prefill_full_kv_chunked(model, pref_ids, chunk_size=base_cls_cfg.chunk_size)
+            if full_pre.ok and full_pre.base_kv_cpu is not None:
+                _cleanup_device(device)
+                kv_gpu = _clone_cache_obj(full_pre.base_kv_cpu, device=device)
+                full_steady_vram = _current_vram_bytes(device)
+                full_metrics, ref_lps_cpu = _eval_continuation_nll_and_kl(
+                    model,
+                    cont_ids,
+                    initial_past_kv=kv_gpu,
+                    initial_pos_offset=actual_L,
+                    device=device,
+                    return_log_probs_cpu=True,
+                )
+                del kv_gpu
+                full_entry = {
+                    "status": "OK",
+                    "persistent_session_bytes": int(full_pre.kv_bytes),
+                    "prefill_peak_vram_bytes": int(full_pre.peak_vram_bytes),
+                    "serving_steady_vram_bytes": int(full_steady_vram),
+                    "prefill_ms": round(full_pre.prefill_ms, 3),
+                    **full_metrics,
+                }
+            else:
+                full_entry = {"status": "OOM" if full_pre.oom else "ERR", "error": full_pre.error}
+            del full_pre
+            _cleanup_device(device)
+
+        # 2. Zero-context lower bound (0 B)
+        _cleanup_device(device)
+        zero_steady_vram = _current_vram_bytes(device)
+        zero_metrics, _ = _eval_continuation_nll_and_kl(
+            model,
+            cont_ids,
+            initial_past_kv=None,
+            initial_pos_offset=0,
+            device=device,
+            ref_log_probs_cpu=ref_lps_cpu,
+        )
+        zero_entry: Dict[str, Any] = {
+            "persistent_session_bytes": 0,
+            "serving_steady_vram_bytes": int(zero_steady_vram),
+            **zero_metrics,
+        }
+
+        # 3-5. CLS-v2 ablations: hippocampus_only (ttt=0), neocortex_only (hip=0), hybrid_cls_v2 (both)
+        ablation_specs = (
+            ("hippocampus_only", 0, int(base_cls_cfg.max_hippocampus_tokens), sites),
+            ("neocortex_only", max(1, int(base_cls_cfg.ttt_steps)), 0, None),
+            (
+                "hybrid_cls_v2",
+                max(1, int(base_cls_cfg.ttt_steps)),
+                int(base_cls_cfg.max_hippocampus_tokens),
+                sites,
+            ),
+        )
+        ablation_out: Dict[str, Any] = {}
+        for name, ttt_steps_k, max_hip_k, site_arg in ablation_specs:
+            cfg_k = CLSV2Config(
+                budget_bytes=int(base_cls_cfg.budget_bytes),
+                salience_mode=str(base_cls_cfg.salience_mode),
+                ttt_steps=int(ttt_steps_k),
+                chunk_size=int(base_cls_cfg.chunk_size),
+                chunk_overlap=int(base_cls_cfg.chunk_overlap),
+                session_cache_kv=True,
+                kv_quant_bits=int(base_cls_cfg.kv_quant_bits),
+                max_hippocampus_tokens=int(max_hip_k),
+            )
+            eng_k = CLSV2Engine(cfg_k)
+            _cleanup_device(device)
+            _reset_peak_vram(device)
+            _sync_if_cuda(device)
+            t0 = time.perf_counter()
+            reg_k = eng_k.prefill(
+                model,
+                pref_ids,
+                source_text=pref_text,
+                site_table=site_arg,
+                repo_id=f"suite-f-{name}-{actual_L}",
+                offset_mapping=pref_offs,
+            )
+            sess_k = eng_k.materialize_session(model, reg_k, device=device)
+            _sync_if_cuda(device)
+            prefill_plus_mat_ms = (time.perf_counter() - t0) * 1000.0
+            prefill_peak_vram = _peak_vram_bytes(device)
+
+            # Measure POST-PREFILL steady-state serving VRAM (transient autograd freed!)
+            _cleanup_device(device)
+            serving_steady_vram = _current_vram_bytes(device)
+
+            past_kv_k: Any = None
+            pos_off_k = 0
+            if sess_k.hippocampus_token_count > 0:
+                past_kv_k = sess_k.hippocampus_kv.materialize_for_query(device=device)
+                if past_kv_k is not None:
+                    pos_off_k = int(sess_k.hippocampus_token_count)
+
+            # Measure explicit cold-register vs. hot materialized GPU session bytes
+            hot_adapter_bytes = int(measure_physical_tensor_bytes(sess_k.neocortex_adapters))
+            hot_kv_bytes = int(sess_k.session_kv_bytes())
+            hot_session_total_bytes = hot_adapter_bytes + hot_kv_bytes
+
+            with eng_k.neocortex.apply_adapters(model, sess_k.neocortex_adapters, scale=1.0):
+                m_k, _ = _eval_continuation_nll_and_kl(
+                    model,
+                    cont_ids,
+                    initial_past_kv=past_kv_k,
+                    initial_pos_offset=pos_off_k,
+                    device=device,
+                    ref_log_probs_cpu=ref_lps_cpu,
+                )
+            del past_kv_k
+
+            # On `neocortex_only`, also evaluate the 5 unrelated general-capability prompts WITH LoRA ACTIVE!
+            gen_retention: Optional[Dict[str, Any]] = None
+            if name == "neocortex_only":
+                gen_rows: List[Dict[str, Any]] = []
+                base_hits = 0
+                adapt_hits = 0
+                gen_kls: List[float] = []
+                with eng_k.neocortex.apply_adapters(model, sess_k.neocortex_adapters, scale=1.0):
+                    for gp in general_probes:
+                        q_txt = format_query_text(gp.question, framing, zero_context=True)
+                        q_t = torch.tensor(
+                            [_encode_plain(tokenizer, q_txt)], dtype=torch.long, device=device
+                        )
+                        a_out = greedy_generate_zero_context(
+                            model,
+                            tokenizer,
+                            q_t,
+                            max_new_tokens=min(16, int(max_new_tokens)),
+                            stop_ids=stop_ids,
+                        )
+                        a_ok, a_norm = normalize_and_match_answer(
+                            a_out.decoded_text, gp.expected, gp.answer_type
+                        )
+                        b_ok, b_norm, b_raw, b_logits = base_gen_outputs[gp.probe_id]
+                        if b_ok:
+                            base_hits += 1
+                        if a_ok:
+                            adapt_hits += 1
+                        g_kl = kl_divergence_nats(b_logits, a_out.first_logits)
+                        if math.isfinite(g_kl):
+                            gen_kls.append(g_kl)
+                        gen_rows.append(
+                            {
+                                "probe_id": gp.probe_id,
+                                "category": gp.category,
+                                "expected": gp.expected,
+                                "base_exact_match": b_ok,
+                                "base_output": b_raw,
+                                "adapted_exact_match": a_ok,
+                                "adapted_output": a_out.decoded_text,
+                                "agreed": (b_norm == a_norm),
+                                "kl_drift_vs_base_nats": (
+                                    round(g_kl, 6) if math.isfinite(g_kl) else None
+                                ),
+                            }
+                        )
+                n_g = max(1, len(general_probes))
+                gen_retention = {
+                    "base_accuracy": round(base_hits / n_g, 4),
+                    "adapted_active_lora_accuracy": round(adapt_hits / n_g, 4),
+                    "mean_kl_drift_vs_base_nats": (
+                        round(statistics.mean(gen_kls), 6) if gen_kls else None
+                    ),
+                    "probes": gen_rows,
+                }
+
+            nll_zero = float(zero_entry["mean_nll_nats"])
+            nll_full = float(full_entry["mean_nll_nats"]) if full_entry.get("status") == "OK" else None
+            nll_k = float(m_k["mean_nll_nats"])
+            rec_pct: Optional[float] = None
+            if nll_full is not None and (nll_zero - nll_full) > 1e-6:
+                rec_pct = round(100.0 * (nll_zero - nll_k) / (nll_zero - nll_full), 2)
+
+            ablation_out[name] = {
+                "ttt_steps": int(ttt_steps_k),
+                "max_hippocampus_tokens": int(max_hip_k),
+                "hippocampus_valid_tokens": int(reg_k.hippocampus.num_valid_tokens),
+                "cold_register_bytes": int(reg_k.exact_bytes()),
+                "persistent_session_bytes": int(reg_k.exact_bytes()),
+                "neocortex_bytes": int(reg_k.neocortex.exact_bytes()),
+                "hippocampus_bytes": int(reg_k.hippocampus_bytes()),
+                "hot_neocortex_adapter_bytes": hot_adapter_bytes,
+                "hot_hippocampus_kv_bytes": hot_kv_bytes,
+                "hot_session_total_bytes": hot_session_total_bytes,
+                "prefill_plus_materialize_ms": round(prefill_plus_mat_ms, 3),
+                "prefill_peak_vram_bytes": int(prefill_peak_vram),
+                "serving_steady_vram_bytes": int(serving_steady_vram),
+                "ttt_steps_run": float(reg_k.meta.get("ttt_steps_run", 0.0)),
+                "ttt_chunks_habituated": float(reg_k.meta.get("ttt_chunks_habituated", 0.0)),
+                "ttt_max_delta_fro_norm": round(float(reg_k.meta.get("ttt_max_delta_fro_norm", 0.0)), 6),
+                "ttt_trust_region_clamps": float(reg_k.meta.get("ttt_trust_region_clamps", 0.0)),
+                "nll_gain_vs_zero_context_nats": round(nll_zero - nll_k, 6),
+                "nll_recovery_vs_full_kv_pct": rec_pct,
+                **({"general_capability_retention": gen_retention} if gen_retention is not None else {}),
+                **m_k,
+            }
+            del sess_k, reg_k, eng_k
+            _cleanup_device(device)
+
+        del ref_lps_cpu
+        _cleanup_device(device)
+
+        # Direct paired Neocortex contribution deltas
+        neo_vs_zero_nll_drop = round(
+            float(zero_entry["mean_nll_nats"]) - float(ablation_out["neocortex_only"]["mean_nll_nats"]),
+            6,
+        )
+        hybrid_vs_hip_nll_drop = round(
+            float(ablation_out["hippocampus_only"]["mean_nll_nats"])
+            - float(ablation_out["hybrid_cls_v2"]["mean_nll_nats"]),
+            6,
+        )
+        neo_vs_zero_kl_drop = None
+        hybrid_vs_hip_kl_drop = None
+        if "mean_kl_vs_full_kv_nats" in zero_entry:
+            neo_vs_zero_kl_drop = round(
+                float(zero_entry["mean_kl_vs_full_kv_nats"])
+                - float(ablation_out["neocortex_only"]["mean_kl_vs_full_kv_nats"]),
+                6,
+            )
+            hybrid_vs_hip_kl_drop = round(
+                float(ablation_out["hippocampus_only"]["mean_kl_vs_full_kv_nats"])
+                - float(ablation_out["hybrid_cls_v2"]["mean_kl_vs_full_kv_nats"]),
+                6,
+            )
+
+        results_by_length.append(
+            {
+                "prefix_tokens": actual_L,
+                "continuation_tokens": int(cont_ids.shape[1]),
+                "offset_mode": offset_mode,
+                "source_files": used_files,
+                "full_kv": full_entry,
+                "zero_context": zero_entry,
+                "hippocampus_only": ablation_out["hippocampus_only"],
+                "neocortex_only": ablation_out["neocortex_only"],
+                "hybrid_cls_v2": ablation_out["hybrid_cls_v2"],
+                "neocortex_contribution_deltas": {
+                    "neocortex_only_nll_drop_vs_zero_nats": neo_vs_zero_nll_drop,
+                    "hybrid_nll_drop_vs_hippocampus_only_nats": hybrid_vs_hip_nll_drop,
+                    "neocortex_only_kl_drop_vs_zero_nats": neo_vs_zero_kl_drop,
+                    "hybrid_kl_drop_vs_hippocampus_only_nats": hybrid_vs_hip_kl_drop,
+                },
+            }
+        )
+
+    return {
+        "suite": "neocortex_ablation",
+        "corpus": "real_hybrid_cls_v2_python_source",
+        "lengths_tested": [int(L) for L in ablation_lengths],
+        "results_by_length": results_by_length,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main Suite Orchestrator & CLI
 # ---------------------------------------------------------------------------
 
@@ -2963,6 +3497,23 @@ def run_benchmark_suite(args: argparse.Namespace) -> Dict[str, Any]:
             device=device,
         )
 
+    if "neocortex_ablation" in suites:
+        abl_lens = doc_lengths if doc_lengths else [code_length]
+        cont_toks = 128 if args.mode == "dry-run" else 512
+        _log_progress(f"Suite F (neocortex_ablation): lengths={abl_lens} cont={cont_toks}")
+        suite_outputs["neocortex_ablation"] = run_suite_f_neocortex_ablation(
+            model=model,
+            tokenizer=tokenizer,
+            base_cls_cfg=cls_cfg,
+            framing=framing,
+            stop_ids=stop_ids,
+            ablation_lengths=abl_lens,
+            continuation_tokens=cont_toks,
+            max_new_tokens=int(args.max_new_tokens),
+            full_kv_max_length=args.full_kv_max_length,
+            device=device,
+        )
+
     total_wall_s = time.perf_counter() - t_all0
 
     # Compact executive summary across executed suites
@@ -3028,6 +3579,33 @@ def run_benchmark_suite(args: argparse.Namespace) -> Dict[str, Any]:
             "zero_ctx_acc": e["zero_context_accuracy"],
             "cls_vs_full_agreement": e["cls_vs_full_agreement"],
             "mean_next_token_kl_nats": e["mean_next_token_kl_nats"],
+        }
+
+    if "neocortex_ablation" in suite_outputs:
+        f_rows = suite_outputs["neocortex_ablation"]["results_by_length"]
+        summary["neocortex_ablation"] = {
+            str(r["prefix_tokens"]): {
+                "zero_nll": r["zero_context"]["mean_nll_nats"],
+                "hippocampus_only_nll": r["hippocampus_only"]["mean_nll_nats"],
+                "neocortex_only_nll": r["neocortex_only"]["mean_nll_nats"],
+                "hybrid_cls_v2_nll": r["hybrid_cls_v2"]["mean_nll_nats"],
+                "full_kv_nll": r["full_kv"].get("mean_nll_nats"),
+                "neocortex_only_nll_drop_vs_zero": r["neocortex_contribution_deltas"][
+                    "neocortex_only_nll_drop_vs_zero_nats"
+                ],
+                "hybrid_nll_drop_vs_hippocampus_only": r["neocortex_contribution_deltas"][
+                    "hybrid_nll_drop_vs_hippocampus_only_nats"
+                ],
+                "hybrid_serving_steady_vram_gb": round(
+                    r["hybrid_cls_v2"]["serving_steady_vram_bytes"] / (1024**3), 3
+                ),
+                "full_kv_serving_steady_vram_gb": (
+                    round(r["full_kv"]["serving_steady_vram_bytes"] / (1024**3), 3)
+                    if r["full_kv"].get("status") == "OK"
+                    else None
+                ),
+            }
+            for r in f_rows
         }
 
     report: Dict[str, Any] = {

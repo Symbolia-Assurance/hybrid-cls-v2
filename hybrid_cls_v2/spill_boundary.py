@@ -259,7 +259,13 @@ class WholeSymbolSpillBoundary:
                 matched_symbols=tuple(matched),
             )
 
-        if evicted_hit or (dropped_bits >= self.excess_bits_threshold):
+        has_targeted_query = bool(query_symbols) and any(
+            bool(normalize_symbol(s)) for s in query_symbols
+        )
+        # Targeted symbol queries use the calibrated Whole-Symbol Bloom + saturation fuse:
+        # escalate iff bloom_saturated (handled above) OR a queried symbol hit the evicted Bloom.
+        # Untargeted queries (no query_symbols) conservatively escalate if excess dropped bits >= threshold.
+        if evicted_hit or ((not has_targeted_query) and (dropped_bits >= self.excess_bits_threshold)):
             return SpillDecision(
                 status="CAPACITY_EXCEEDED",
                 should_escalate_to_ol=True,

@@ -415,6 +415,10 @@ class CLSV2Engine:
             "hippocampus_valid_tokens": float(packed_hip.num_valid_tokens),
             "ttt_steps_run": float(neo_stats.get("ttt_steps_run", 0.0)),
             "ttt_chunks_skipped_noise": float(neo_stats.get("ttt_chunks_skipped_noise", 0.0)),
+            "ttt_chunks_habituated": float(neo_stats.get("ttt_chunks_habituated", 0.0)),
+            "ttt_eff_lr": float(neo_stats.get("ttt_eff_lr", 0.0)),
+            "ttt_trust_region_clamps": float(neo_stats.get("ttt_trust_region_clamps", 0.0)),
+            "ttt_max_delta_fro_norm": float(neo_stats.get("ttt_max_delta_fro_norm", 0.0)),
             "lora_rank": float(neo_stats.get("lora_rank", 0.0)),
             "lora_target_count": float(neo_stats.get("lora_target_count", 0.0)),
         }

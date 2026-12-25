@@ -330,6 +330,18 @@ def test_whole_symbol_bloom_decoy_fpr_under_1pct_and_saturation_fuse():
     assert dec.evicted_symbol_hit is True
     assert dec.bloom_saturated is False
 
+    # Targeted query for a NON-evicted symbol while Bloom is unsaturated -> WITHIN_CAPACITY
+    # (prevents global dropped filler bits from falsely flagging retained-symbol queries; Issue #3)
+    unseen_dec = sb.evaluate(query_symbols=["RETAINED_NON_EVICTED_SYMBOL_999"])
+    if not unseen_dec.evicted_symbol_hit:
+        assert unseen_dec.status == "WITHIN_CAPACITY"
+        assert unseen_dec.should_escalate_to_ol is False
+
+    # Untargeted query (no query_symbols) still fails closed on excess_dropped_bits >= threshold
+    global_dec = sb.evaluate()
+    assert global_dec.status == "CAPACITY_EXCEEDED"
+    assert global_dec.should_escalate_to_ol is True
+
     # Decoy FPR at 40 evicted symbols must stay < 1%
     fp_40 = sum(1 for d in decoys if sb.contains_symbol(d))
     assert fp_40 / len(decoys) < 0.01
