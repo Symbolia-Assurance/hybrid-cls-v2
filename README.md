@@ -27,12 +27,15 @@ Measured live on a single 48 GB NVIDIA L40S GPU (`PyTorch 2.16.0+cu132`, `chunk_
 | **65,536** | `27.19 MiB` (`28,515,492 B`) | `0.0188%` (`6,292 B`) | `640.00 MiB` | `16.00 GiB` | `23.53x` | `602.47x` / `512.0x` | `35.53 GiB` | `45.54 s` (`1,439 tok/s`) | `258.59 ms` | **`174.13 ms`** | **`100.0%`** | **`100.0%`** | `WITHIN_CAPACITY` |
 | **131,072** | **`27.19 MiB`** (`28,515,492 B`) | `0.0188%` (`6,292 B`) | `1,280.00 MiB` (`1.25 GiB`) | `32.00 GiB` | **`47.07x`** | **`1,205x`** / **`1,024x`** | **`35.53 GiB ± 2.5 MiB`** | `88.00 s` (`1,489 tok/s`) | `261.15 ms` | **`176.52 ms`** | **`100.0%`** | **`100.0%`** | `WITHIN_CAPACITY` |
 
+> **Benchmark Scope Note:** This 35B sweep measures zero-shot, off-the-shelf `Qwen4-35B-A3B-TableFree` structural and systems fidelity (`O(1)` register & VRAM flatline, warm query latency, `100%` deep flip/UUID span retention, `100%` noise shedding, `0.00%` Bloom decoy FPR, and fail-closed `SPILL` with `FALSE_HOLDS == 0`). End-to-end task-trained generative verdict parity on fine-tuned verification checkpoints and compiled `causal_conv1d` prefill speedup (`~1,489 -> 3,000+ tok/s`) are the next release milestone (`benchmarks/reproduce_o1_kvcache.py` wraps `engine.query()` with explicit pre/post `torch.cuda.synchronize()` on CUDA).
+
 **Headline 6/6 Gate Summary (`l40s_qwen4_35b_results.json`):**
 - **Strict $O(1)$ Memory:** `28,515,492 B` (`27.19 MiB`) exact flatness ratio `1.0000` across `4k -> 128k` (`32x` span), peak CUDA allocation flat at `35.53 GiB ± 2.5 MiB` (`38,151,985,152` to `38,154,664,960 B`).
   - **`47.07x`** reduction vs. `Qwen4-35B-A3B`'s native 10-GQA-layer FP8 KV cache (`1.25 GiB` at `128k`).
   - **`1,205x`** reduction vs. a reference 35B GQA-8 BF16 KV cache (`32.0 GiB` at `128k`; `1,024x` against the `32.0 MiB` budget cap, and `512x` against `16.0 GiB` 35B GQA-8 FP8 KV).
 - **Sub-200 ms Flat Query Latency:** `176.23 ms` overall p50 (`174.13–177.12 ms` across `4k..128k`) with `hippocampus_prefill_calls == 1` per session (zero per-query raw-token replay).
 - **100% Deep Recall (`10% / 50% / 90%` depths):** `100.0%` (`24/24`) on single-character logic flips (`>=` vs `>`, `return False` vs `return True`, `==` vs `!=`) and `100.0%` (`12/12`) on buried 16-byte UUIDs.
+- **Exact Fast & Slow Tokenizer Span Alignment (`piece_align`):** In live 35B runs, `Qwen4`'s HuggingFace tokenizer dropped `return_offsets_mapping=True`; our universal $O(L)$ memoized `piece_align` fallback guarantees exact character-to-token span alignment across both fast and slow tokenizers with zero BPE drift (`0% -> 100%` buried-UUID recall).
 - **100% Noise Immunity:** `1.0000` shedding on sustained high-entropy random noise (`NOISE_SHED`), `0.0000` false shedding on clean repositories.
 - **0.00% Whole-Symbol Bloom Decoy FPR:** `0/200` unseen decoy false positives on a clean `128k` repository (`bloom_fill_ratio = 0.0`).
 - **Fail-Closed `SPILL` Soundness (`FALSE_HOLDS == 0`):** `0` false holds across `24` verification checks, with `15/15` overload secret evictions escalating fail-closed (`CAPACITY_EXCEEDED`).

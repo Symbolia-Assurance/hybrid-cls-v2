@@ -763,8 +763,12 @@ def cls_v2_verify_probe(
     Returns (verdict, escalated_to_ol, latency_ms, recalled_in_cls, used_session_kv).
     """
     q_ids = torch.tensor([tokenizer.encode(probe.query_prompt)], dtype=torch.long, device=device)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
     t0 = time.perf_counter()
     q_res = engine.query(model, session, q_ids, query_symbols=[probe.symbol])
+    if device.type == "cuda":
+        torch.cuda.synchronize()
     latency_ms = (time.perf_counter() - t0) * 1000.0
 
     spill = q_res.spill

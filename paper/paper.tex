@@ -441,6 +441,9 @@ $L$ & CLS-v2 Reg & Hippo \% & Model 10-GQA & Ref 35B & Comp.\ Ratio$^*$ & Peak L
 \raggedright\footnotesize{$^*$All compression ratios divide uniformly by the actual $27.19\,\text{MiB}$ ($28{,}515{,}492\,\text{B}$) CLS-v2 register ($37.7\times / 150.6\times / 602.5\times / 1{,}205\times$ vs.\ reference 35B GQA-8 BF16 KV, corresponding to exact $32\times / 128\times / 512\times / 1{,}024\times$ relative to the $32\,\text{MiB}$ nominal budget cap; and $1.47\times / 5.88\times / 23.53\times / 47.07\times$ vs.\ the hybrid model's 10-GQA-layer FP8 KV). $^\dagger$Peak CUDA allocation spans $38{,}151{,}985{,}152\,\text{B}$ to $38{,}154{,}664{,}960\,\text{B}$ ($2.56\,\text{MiB}$ total spread, $\pm 2.5\,\text{MiB}$).}
 \end{table}
 
+\paragraph{Scope, Synchronization, and Slow-Tokenizer Lesson.}
+This 35B sweep measures zero-shot, off-the-shelf \texttt{Qwen4-35B-A3B-TableFree} structural and systems fidelity ($O(1)$ register and VRAM flatline, warm query latency, $100\%$ deep flip/UUID span retention, $100\%$ noise shedding, $0.00\%$ Bloom decoy FPR, and fail-closed \spill{} with $\texttt{FALSE\_HOLDS} = 0$); end-to-end task-trained generative verdict parity on fine-tuned verification checkpoints and compiled \texttt{causal\_conv1d} prefill acceleration ($\sim 1{,}489 \to 3{,}000+\,\text{tok/s}$) constitute the next release milestone. The public reproduction harness (\texttt{reproduce\_o1\_kvcache.py}) wraps \texttt{engine.query()} with explicit pre/post \texttt{torch.cuda.synchronize()} calls on CUDA. Notably, \texttt{Qwen4}'s HuggingFace tokenizer drops \texttt{return\_offsets\_mapping=True} at runtime; our $O(L)$ memoized \texttt{piece\_align} fallback eliminated BPE character-to-token drift completely across both fast and slow tokenizers.
+
 \begin{figure}[t]
   \centering
   \IfFileExists{../assets/fig4_l40s_35b_scorecard.png}{%

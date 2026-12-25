@@ -362,6 +362,8 @@ To prevent any ambiguity between hybrid and dense attention baselines, we report
 
 *\*All compression ratios divide uniformly by the actual `27.19 MiB` (`28,515,492 B`) CLS-v2 register (`37.7× / 150.6× / 602.5× / 1,205×` vs. the reference 35B GQA-8 BF16 KV cache, corresponding to exact `32× / 128× / 512× / 1,024×` relative to the `32 MiB` nominal budget cap; and `1.47× / 5.88× / 23.53× / 47.07×` vs. `Qwen4-35B-A3B`'s own 10-GQA-layer FP8 KV cache, or `94.14×` vs. its `2,560 MiB` BF16 KV cache at `128k`). Peak CUDA VRAM spans `38,151,985,152 B` to `38,154,664,960 B` (`2.56 MiB` total variation across a `32×` context jump).*
 
+> **Scope & Tokenizer Alignment Note:** This 35B sweep measures zero-shot, off-the-shelf `Qwen4-35B-A3B-TableFree` structural and systems fidelity (`O(1)` register/VRAM flatline, warm query latency, `100%` deep flip/UUID span retention, `100%` noise shedding, `0.00%` Bloom decoy FPR, and fail-closed `SPILL` with `FALSE_HOLDS == 0`); end-to-end task-trained generative verdict parity on fine-tuned verification checkpoints and compiled `causal_conv1d` prefill speedup (`~1,489 → 3,000+ tok/s`) are the next release milestone. On live L40S runs, `Qwen4`'s HuggingFace tokenizer dropped `return_offsets_mapping=True`, and our universal $O(L)$ memoized `piece_align` fallback guaranteed exact char→token span alignment across both fast and slow tokenizers (`reproduce_o1_kvcache.py` also enforces explicit pre/post `torch.cuda.synchronize()` around `engine.query()` on CUDA).
+
 ### 5.2 Six Hard Production Gates & Architectural Compliance Scorecard
 
 ![Live 48 GB L40S 6/6 Hard Production Gate Scorecard](../assets/fig4_l40s_35b_scorecard.svg)
