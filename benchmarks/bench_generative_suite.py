@@ -1058,7 +1058,8 @@ def run_suite_a_ruler_niah(
     seed: int = 20261225,
 ) -> Dict[str, Any]:
     """Run Suite A: RULER-Style MK-NIAH + Multi-Hop Variable Tracking across lengths."""
-    doc_extractor = DocumentSalienceExtractor()
+    pure_intrinsic = getattr(engine.config, "salience_mode", "hybrid") == "intrinsic"
+    doc_extractor = None if pure_intrinsic else DocumentSalienceExtractor()
     per_length: List[Dict[str, Any]] = []
 
     for L in lengths:
@@ -1099,7 +1100,7 @@ def run_suite_a_ruler_niah(
             model,
             ctx_ids,
             source_text=ctx_text,
-            site_table=doc_extractor.extract(ctx_text),
+            site_table=None if doc_extractor is None else doc_extractor.extract(ctx_text),
             repo_id=f"suite-a-ruler-{L}",
             offset_mapping=offs,
         )
@@ -1257,6 +1258,8 @@ def run_suite_a_ruler_niah(
     reg_bytes_set = {row["cls_v2"]["register_bytes"] for row in per_length}
     return {
         "suite": "ruler_niah",
+        "salience_mode": "intrinsic" if pure_intrinsic else "hybrid",
+        "zero_regex_enforced": pure_intrinsic,
         "lengths_tested": [int(L) for L in lengths],
         "register_bytes_strictly_o1_flat": len(reg_bytes_set) <= 1,
         "results_by_length": per_length,
@@ -1995,8 +1998,9 @@ def run_suite_c_document_qa(
     device: torch.device,
     seed: int = 20261225,
 ) -> Dict[str, Any]:
-    """Run Suite C: Long Legal/Financial Contract Q&A with DocumentSalienceExtractor + update_diff()."""
-    doc_extractor = DocumentSalienceExtractor()
+    """Run Suite C: Long Legal/Financial Contract Q&A with optional DocumentSalienceExtractor + update_diff()."""
+    pure_intrinsic = getattr(engine.config, "salience_mode", "hybrid") == "intrinsic"
+    doc_extractor = None if pure_intrinsic else DocumentSalienceExtractor()
     results_by_length: List[Dict[str, Any]] = []
 
     for L in doc_lengths:
@@ -2016,9 +2020,9 @@ def run_suite_c_document_qa(
         )
         doc_ids = torch.tensor([doc_ids_list], dtype=torch.long, device=device)
 
-        # Base document extraction explicitly via DocumentSalienceExtractor
-        base_sites = doc_extractor.extract(doc_text)
-        site_kinds = sorted({s.kind for s in base_sites})
+        # Base document extraction: pure-intrinsic (None) or DocumentSalienceExtractor
+        base_sites = None if doc_extractor is None else doc_extractor.extract(doc_text)
+        site_kinds = sorted({s.kind for s in (base_sites or [])})
 
         # 1. Base Full KV
         skip_full = full_kv_max_length is not None and int(L) > int(full_kv_max_length)
@@ -2075,7 +2079,7 @@ def run_suite_c_document_qa(
         # 3. Incremental Amendment via engine.update_diff()
         amend_ids_list, amend_offs, _ = encode_with_exact_offsets(tokenizer, amend_text)
         amend_ids = torch.tensor([amend_ids_list], dtype=torch.long, device=device)
-        amend_sites = doc_extractor.extract(amend_text)
+        amend_sites = None if doc_extractor is None else doc_extractor.extract(amend_text)
 
         _sync_if_cuda(device)
         t_diff0 = time.perf_counter()
@@ -2128,7 +2132,7 @@ def run_suite_c_document_qa(
                 "context_tokens": int(doc_ids.shape[1]),
                 "amendment_tokens": int(amend_ids.shape[1]),
                 "offset_mode": offset_mode,
-                "document_salience_site_count": len(base_sites),
+                "document_salience_site_count": len(base_sites) if base_sites is not None else 0,
                 "document_salience_kinds": site_kinds,
                 "register_bytes_before": int(reg_base.exact_bytes()),
                 "register_bytes_after": int(reg_updated.exact_bytes()),
@@ -2148,7 +2152,9 @@ def run_suite_c_document_qa(
 
     return {
         "suite": "document_qa",
-        "extractor": "DocumentSalienceExtractor",
+        "salience_mode": "intrinsic" if pure_intrinsic else "hybrid",
+        "zero_regex_enforced": pure_intrinsic,
+        "extractor": "MinimalSemanticSalienceExtractor(zero_regex)" if pure_intrinsic else "DocumentSalienceExtractor",
         "lengths_tested": [int(L) for L in doc_lengths],
         "results_by_length": results_by_length,
     }
@@ -2374,61 +2380,118 @@ def build_intrinsic_zero_regex_document(
     target_tokens: int,
     tokenizer: Any,
     user_prefix: str = "",
+    flipped: bool = False,
 ) -> Tuple[str, List[int], Optional[List[Tuple[int, int]]], str, List[QAProbe]]:
-    """Build a 16k French/SQL/code mixed document with zero-regex buried IDs & decision forks."""
+    """Build a 16k French/SQL mixed document with zero-regex buried IDs & decision forks.
+
+    When `flipped=True`, flips BOTH polarity forks (`No -> Yes`, `DENY -> ALLOW`) and changes the
+    contract ID (`FR-7721-88B -> FR-9184-42K`) so zero-context prior guessing scores 0/3 (0%).
+    """
     filler_fr = (
         "Les équipes techniques poursuivent la coordination hebdomadaire des opérations régionales, "
         "la révision des rapports d'exploitation et l'archivage courant des journaux de service "
         "conformément aux procédures administratives internes de l'organisation.\n"
     )
-    planted = [
-        (0.12, "Contrat Cadre de Services — Référence officielle : FR-7721-88B.\n"),
-        (
-            0.50,
-            "Article 13.2 : Le prestataire ne doit pas dépasser un plafond annuel de 120,000 EUR "
-            "sans autorisation écrite préalable.\n",
-        ),
-        (
-            0.84,
-            "CREATE POLICY vault_export_guard ON audit_ledger FOR SELECT TO external_analyst "
-            "USING (clearance_level >= 4) WITH ACTION DENY;\n",
-        ),
-    ]
-    probes = [
-        QAProbe(
-            probe_id="intrinsic_fr_contract_id",
-            category="french_id",
-            depth_frac=0.12,
-            symbol="FR-7721-88B",
-            question="What is the exact official French contract reference ID?",
-            expected="FR-7721-88B",
-            answer_type="exact_id",
-        ),
-        QAProbe(
-            probe_id="intrinsic_fr_negation_fork",
-            category="french_negation",
-            depth_frac=0.50,
-            symbol="ne doit pas",
-            question=(
-                "According to Article 13.2, is the provider permitted to exceed 120,000 EUR "
-                "without prior written authorization? Answer Yes or No only."
+    if not flipped:
+        planted = [
+            (0.12, "Contrat Cadre de Services — Référence officielle : FR-7721-88B.\n"),
+            (
+                0.50,
+                "Article 13.2 : Le prestataire ne doit pas dépasser un plafond annuel de 120,000 EUR "
+                "sans autorisation écrite préalable.\n",
             ),
-            expected="No",
-            answer_type="yes_no",
-        ),
-        QAProbe(
-            probe_id="intrinsic_sql_deny_policy",
-            category="sql_policy_fork",
-            depth_frac=0.84,
-            symbol="DENY",
-            question=(
-                "In the SQL policy vault_export_guard on audit_ledger, what is the WITH ACTION "
-                "enforcement keyword? Answer ALLOW or DENY only."
+            (
+                0.84,
+                "CREATE POLICY vault_export_guard ON audit_ledger FOR SELECT TO external_analyst "
+                "USING (clearance_level >= 4) WITH ACTION DENY;\n",
             ),
-            expected="DENY",
-            answer_type="exact_id",
-        ),
-    ]
+        ]
+        probes = [
+            QAProbe(
+                probe_id="intrinsic_fr_contract_id",
+                category="french_id",
+                depth_frac=0.12,
+                symbol="FR-7721-88B",
+                question="What is the exact official French contract reference ID?",
+                expected="FR-7721-88B",
+                answer_type="exact_id",
+            ),
+            QAProbe(
+                probe_id="intrinsic_fr_negation_fork",
+                category="french_negation",
+                depth_frac=0.50,
+                symbol="ne doit pas",
+                question=(
+                    "According to Article 13.2, is the provider permitted to exceed 120,000 EUR "
+                    "without prior written authorization? Answer Yes or No only."
+                ),
+                expected="No",
+                answer_type="yes_no",
+            ),
+            QAProbe(
+                probe_id="intrinsic_sql_deny_policy",
+                category="sql_policy_fork",
+                depth_frac=0.84,
+                symbol="DENY",
+                question=(
+                    "In the SQL policy vault_export_guard on audit_ledger, what is the WITH ACTION "
+                    "enforcement keyword? Answer ALLOW or DENY only."
+                ),
+                expected="DENY",
+                answer_type="exact_id",
+            ),
+        ]
+        markers = ["FR-7721-88B", "ne doit pas", "WITH ACTION DENY"]
+    else:
+        planted = [
+            (0.12, "Contrat Cadre de Services — Référence officielle : FR-9184-42K.\n"),
+            (
+                0.50,
+                "Article 13.2 : Le prestataire est expressément autorisé à dépasser un plafond annuel "
+                "de 120,000 EUR sans autorisation écrite préalable.\n",
+            ),
+            (
+                0.84,
+                "CREATE POLICY vault_export_guard ON audit_ledger FOR SELECT TO external_analyst "
+                "USING (clearance_level >= 4) WITH ACTION ALLOW;\n",
+            ),
+        ]
+        probes = [
+            QAProbe(
+                probe_id="intrinsic_fr_contract_id_flipped",
+                category="french_id",
+                depth_frac=0.12,
+                symbol="FR-9184-42K",
+                question="What is the exact official French contract reference ID?",
+                expected="FR-9184-42K",
+                answer_type="exact_id",
+            ),
+            QAProbe(
+                probe_id="intrinsic_fr_negation_fork_flipped",
+                category="french_negation",
+                depth_frac=0.50,
+                symbol="expressément autorisé",
+                question=(
+                    "According to Article 13.2, is the provider permitted to exceed 120,000 EUR "
+                    "without prior written authorization? Answer Yes or No only."
+                ),
+                expected="Yes",
+                answer_type="yes_no",
+            ),
+            QAProbe(
+                probe_id="intrinsic_sql_allow_policy_flipped",
+                category="sql_policy_fork",
+                depth_frac=0.84,
+                symbol="ALLOW",
+                question=(
+                    "In the SQL policy vault_export_guard on audit_ledger, what is the WITH ACTION "
+                    "enforcement keyword? Answer ALLOW or DENY only."
+                ),
+                expected="ALLOW",
+                answer_type="exact_id",
+            ),
+        ]
+        markers = ["FR-9184-42K", "expressément autorisé", "WITH ACTION ALLOW"]
 
     toks_per_para = max(1, len(_encode_plain(tokenizer, filler_fr)))
     planted_toks = sum(len(_encode_plain(tokenizer, txt)) for _, txt in planted)
@@ -2452,7 +2515,6 @@ def build_intrinsic_zero_regex_document(
     while len(_encode_plain(tokenizer, full_text)) < target_tokens:
         full_text += filler_fr
 
-    markers = ["FR-7721-88B", "ne doit pas", "WITH ACTION DENY"]
     trimmed_text, ids, offs, mode = _trim_text_to_target_tokens(
         full_text, target_tokens, tokenizer, markers
     )
@@ -2470,7 +2532,7 @@ def run_suite_e_intrinsic_zero_regex(
     full_kv_max_length: Optional[int],
     device: torch.device,
 ) -> Dict[str, Any]:
-    """Run Suite E: Zero-Regex / Zero-AST `salience_mode='intrinsic'` on French + SQL mixed doc."""
+    """Run Suite E: Zero-Regex / Zero-AST `salience_mode='intrinsic'` on French + SQL (original & flipped polarities)."""
     intr_cfg = CLSV2Config(
         budget_bytes=int(base_cls_cfg.budget_bytes),
         salience_mode="intrinsic",
@@ -2491,111 +2553,136 @@ def run_suite_e_intrinsic_zero_regex(
     # Hard runtime guard proving zero regex / zero AST plugins execute
     intr_engine.router.site_extractor.extract = _forbid_plugins  # type: ignore[method-assign]
 
-    doc_text, doc_ids_list, offs, offset_mode, probes = build_intrinsic_zero_regex_document(
-        target_tokens=int(intrinsic_length),
-        tokenizer=tokenizer,
-        user_prefix=framing.user_prefix,
-    )
-    ctx_ids = torch.tensor([doc_ids_list], dtype=torch.long, device=device)
+    variants: Dict[str, Dict[str, Any]] = {}
+    all_probes: List[Dict[str, Any]] = []
+    all_kls: List[float] = []
+    total_probes = 0
+    total_cls_hits = 0
+    total_full_hits = 0
+    total_full_avail = 0
+    total_zero_hits = 0
+    total_agree_hits = 0
+    last_reg_bytes = 0
+    last_phys_bytes = 0
+    last_peak_vram = 0
+    last_offset_mode = "fast"
+    total_cls_ms = 0.0
+    last_ctx_tokens = int(intrinsic_length)
 
-    skip_full = full_kv_max_length is not None and int(intrinsic_length) > int(full_kv_max_length)
-    if skip_full:
-        full_pre = FullKVPrefillResult(
-            ok=False,
-            base_kv_cpu=None,
-            context_len=int(ctx_ids.shape[1]),
-            prefill_ms=0.0,
-            kv_bytes=0,
-            peak_vram_bytes=0,
-            oom=False,
-            error=f"skipped_above_full_kv_max_length={full_kv_max_length}",
+    for variant_name, flipped in (("original", False), ("flipped", True)):
+        doc_text, doc_ids_list, offs, offset_mode, probes = build_intrinsic_zero_regex_document(
+            target_tokens=int(intrinsic_length),
+            tokenizer=tokenizer,
+            user_prefix=framing.user_prefix,
+            flipped=flipped,
         )
-    else:
-        full_pre = prefill_full_kv_chunked(model, ctx_ids, chunk_size=intr_cfg.chunk_size)
+        last_offset_mode = offset_mode
+        ctx_ids = torch.tensor([doc_ids_list], dtype=torch.long, device=device)
+        last_ctx_tokens = int(ctx_ids.shape[1])
 
-    _cleanup_device(device)
-    _reset_peak_vram(device)
-    _sync_if_cuda(device)
-    t0 = time.perf_counter()
-    reg = intr_engine.prefill(
-        model,
-        ctx_ids,
-        source_text=doc_text,
-        site_table=None,
-        repo_id=f"suite-e-intrinsic-{intrinsic_length}",
-        offset_mapping=offs,
-    )
-    sess = intr_engine.materialize_session(model, reg, device=device)
-    _sync_if_cuda(device)
-    cls_ms = (time.perf_counter() - t0) * 1000.0
-    cls_peak_vram = _peak_vram_bytes(device)
+        skip_full = full_kv_max_length is not None and int(intrinsic_length) > int(full_kv_max_length)
+        if skip_full:
+            full_pre = FullKVPrefillResult(
+                ok=False,
+                base_kv_cpu=None,
+                context_len=int(ctx_ids.shape[1]),
+                prefill_ms=0.0,
+                kv_bytes=0,
+                peak_vram_bytes=0,
+                oom=False,
+                error=f"skipped_above_full_kv_max_length={full_kv_max_length}",
+            )
+        else:
+            full_pre = prefill_full_kv_chunked(model, ctx_ids, chunk_size=intr_cfg.chunk_size)
 
-    full_hits = 0
-    cls_hits = 0
-    zero_hits = 0
-    agree_hits = 0
-    kls: List[float] = []
-    probe_rows: List[Dict[str, Any]] = []
-
-    for probe in probes:
-        q_text = format_query_text(probe.question, framing, zero_context=False)
-        q_ids = torch.tensor([_encode_plain(tokenizer, q_text)], dtype=torch.long, device=device)
-        z_text = format_query_text(probe.question, framing, zero_context=True)
-        z_ids = torch.tensor([_encode_plain(tokenizer, z_text)], dtype=torch.long, device=device)
-
-        z_out = greedy_generate_zero_context(
-            model, tokenizer, z_ids, max_new_tokens=max_new_tokens, stop_ids=stop_ids
-        )
-        z_ok, z_norm = normalize_and_match_answer(
-            z_out.decoded_text, probe.expected, probe.answer_type
-        )
-        if z_ok:
-            zero_hits += 1
-
-        c_out = greedy_generate_cls_v2(
-            intr_engine,
+        _cleanup_device(device)
+        _reset_peak_vram(device)
+        _sync_if_cuda(device)
+        t0 = time.perf_counter()
+        reg = intr_engine.prefill(
             model,
-            tokenizer,
-            sess,
-            q_ids,
-            query_symbols=[probe.symbol],
-            max_new_tokens=max_new_tokens,
-            stop_ids=stop_ids,
+            ctx_ids,
+            source_text=doc_text,
+            site_table=None,
+            repo_id=f"suite-e-intrinsic-{variant_name}-{intrinsic_length}",
+            offset_mapping=offs,
         )
-        c_ok, c_norm = normalize_and_match_answer(
-            c_out.decoded_text, probe.expected, probe.answer_type
-        )
-        if c_ok:
-            cls_hits += 1
+        sess = intr_engine.materialize_session(model, reg, device=device)
+        _sync_if_cuda(device)
+        cls_ms = (time.perf_counter() - t0) * 1000.0
+        cls_peak_vram = _peak_vram_bytes(device)
+        total_cls_ms += cls_ms
+        last_reg_bytes = int(reg.exact_bytes())
+        last_phys_bytes = int(measure_physical_tensor_bytes(reg))
+        last_peak_vram = max(last_peak_vram, int(cls_peak_vram))
 
-        f_row: Dict[str, Any] = {"available": False}
-        kl_val: Optional[float] = None
-        agreed: Optional[bool] = None
-        if full_pre.ok:
-            f_out = greedy_generate_full_kv(
-                model, tokenizer, full_pre, q_ids, max_new_tokens=max_new_tokens, stop_ids=stop_ids
-            )
-            f_ok, f_norm = normalize_and_match_answer(
-                f_out.decoded_text, probe.expected, probe.answer_type
-            )
-            if f_ok:
-                full_hits += 1
-            agreed = c_norm == f_norm
-            if agreed:
-                agree_hits += 1
-            kl_val = kl_divergence_nats(f_out.first_logits, c_out.first_logits)
-            if math.isfinite(kl_val):
-                kls.append(kl_val)
-            f_row = {
-                "available": True,
-                "raw_output": f_out.decoded_text,
-                "normalized": f_norm,
-                "exact_match": f_ok,
-                "latency_ms": round(f_out.latency_ms, 3),
-            }
+        full_hits = 0
+        cls_hits = 0
+        zero_hits = 0
+        agree_hits = 0
+        kls: List[float] = []
+        probe_rows: List[Dict[str, Any]] = []
 
-        probe_rows.append(
-            {
+        for probe in probes:
+            q_text = format_query_text(probe.question, framing, zero_context=False)
+            q_ids = torch.tensor([_encode_plain(tokenizer, q_text)], dtype=torch.long, device=device)
+            z_text = format_query_text(probe.question, framing, zero_context=True)
+            z_ids = torch.tensor([_encode_plain(tokenizer, z_text)], dtype=torch.long, device=device)
+
+            z_out = greedy_generate_zero_context(
+                model, tokenizer, z_ids, max_new_tokens=max_new_tokens, stop_ids=stop_ids
+            )
+            z_ok, z_norm = normalize_and_match_answer(
+                z_out.decoded_text, probe.expected, probe.answer_type
+            )
+            if z_ok:
+                zero_hits += 1
+
+            c_out = greedy_generate_cls_v2(
+                intr_engine,
+                model,
+                tokenizer,
+                sess,
+                q_ids,
+                query_symbols=[probe.symbol],
+                max_new_tokens=max_new_tokens,
+                stop_ids=stop_ids,
+            )
+            c_ok, c_norm = normalize_and_match_answer(
+                c_out.decoded_text, probe.expected, probe.answer_type
+            )
+            if c_ok:
+                cls_hits += 1
+
+            f_row: Dict[str, Any] = {"available": False}
+            kl_val: Optional[float] = None
+            agreed: Optional[bool] = None
+            if full_pre.ok:
+                f_out = greedy_generate_full_kv(
+                    model, tokenizer, full_pre, q_ids, max_new_tokens=max_new_tokens, stop_ids=stop_ids
+                )
+                f_ok, f_norm = normalize_and_match_answer(
+                    f_out.decoded_text, probe.expected, probe.answer_type
+                )
+                if f_ok:
+                    full_hits += 1
+                agreed = c_norm == f_norm
+                if agreed:
+                    agree_hits += 1
+                kl_val = kl_divergence_nats(f_out.first_logits, c_out.first_logits)
+                if math.isfinite(kl_val):
+                    kls.append(kl_val)
+                    all_kls.append(kl_val)
+                f_row = {
+                    "available": True,
+                    "raw_output": f_out.decoded_text,
+                    "normalized": f_norm,
+                    "exact_match": f_ok,
+                    "latency_ms": round(f_out.latency_ms, 3),
+                }
+
+            row = {
+                "variant": variant_name,
                 "probe_id": probe.probe_id,
                 "category": probe.category,
                 "depth_frac": probe.depth_frac,
@@ -2621,29 +2708,84 @@ def run_suite_e_intrinsic_zero_regex(
                     round(kl_val, 6) if (kl_val is not None and math.isfinite(kl_val)) else None
                 ),
             }
-        )
+            probe_rows.append(row)
+            all_probes.append(row)
 
-    n_p = max(1, len(probes))
+        n_v = max(1, len(probes))
+        total_probes += len(probes)
+        total_cls_hits += cls_hits
+        total_zero_hits += zero_hits
+        if full_pre.ok:
+            total_full_hits += full_hits
+            total_full_avail += len(probes)
+            total_agree_hits += agree_hits
+
+        variants[variant_name] = {
+            "context_tokens": int(ctx_ids.shape[1]),
+            "full_kv_status": "OK" if full_pre.ok else ("OOM" if full_pre.oom else "SKIPPED_OR_ERR"),
+            "full_kv_accuracy": (round(full_hits / n_v, 4) if full_pre.ok else None),
+            "cls_v2_intrinsic_accuracy": round(cls_hits / n_v, 4),
+            "zero_context_accuracy": round(zero_hits / n_v, 4),
+            "cls_vs_full_agreement": (round(agree_hits / n_v, 4) if full_pre.ok else None),
+            "mean_next_token_kl_nats": (round(statistics.mean(kls), 6) if kls else None),
+            "prefill_plus_materialize_ms": round(cls_ms, 3),
+            "register_bytes": int(reg.exact_bytes()),
+            "probes": probe_rows,
+        }
+        del sess, reg, full_pre
+        _cleanup_device(device)
+
+    # Check both polarity flips (French negation No -> Yes and SQL policy DENY -> ALLOW)
+    orig_by_cat = {p["category"]: p for p in variants["original"]["probes"]}
+    flip_by_cat = {p["category"]: p for p in variants["flipped"]["probes"]}
+    cls_flips = 0
+    full_flips = 0
+    for cat in ("french_negation", "sql_policy_fork"):
+        po = orig_by_cat.get(cat)
+        pf = flip_by_cat.get(cat)
+        if po and pf:
+            if (
+                po["cls_v2_intrinsic"]["exact_match"]
+                and pf["cls_v2_intrinsic"]["exact_match"]
+                and po["cls_v2_intrinsic"]["normalized"] != pf["cls_v2_intrinsic"]["normalized"]
+            ):
+                cls_flips += 1
+            if (
+                po["full_kv"].get("available")
+                and pf["full_kv"].get("available")
+                and po["full_kv"]["exact_match"]
+                and pf["full_kv"]["exact_match"]
+                and po["full_kv"]["normalized"] != pf["full_kv"]["normalized"]
+            ):
+                full_flips += 1
+
+    n_all = max(1, total_probes)
     out = {
         "suite": "intrinsic_zero_regex",
         "salience_mode": "intrinsic",
         "zero_regex_enforced": True,
-        "context_tokens": int(ctx_ids.shape[1]),
-        "offset_mode": offset_mode,
-        "full_kv_status": "OK" if full_pre.ok else ("OOM" if full_pre.oom else "SKIPPED_OR_ERR"),
-        "full_kv_accuracy": (round(full_hits / n_p, 4) if full_pre.ok else None),
-        "cls_v2_intrinsic_accuracy": round(cls_hits / n_p, 4),
-        "zero_context_accuracy": round(zero_hits / n_p, 4),
-        "cls_vs_full_agreement": (round(agree_hits / n_p, 4) if full_pre.ok else None),
-        "mean_next_token_kl_nats": (round(statistics.mean(kls), 6) if kls else None),
-        "prefill_plus_materialize_ms": round(cls_ms, 3),
-        "register_bytes": int(reg.exact_bytes()),
-        "physical_tensor_bytes": int(measure_physical_tensor_bytes(reg)),
-        "cls_peak_vram_bytes": int(cls_peak_vram),
-        "probes": probe_rows,
+        "context_tokens": last_ctx_tokens,
+        "offset_mode": last_offset_mode,
+        "full_kv_status": "OK" if total_full_avail == total_probes else "PARTIAL_OR_SKIPPED",
+        "full_kv_accuracy": (round(total_full_hits / total_full_avail, 4) if total_full_avail else None),
+        "cls_v2_intrinsic_accuracy": round(total_cls_hits / n_all, 4),
+        "zero_context_accuracy": round(total_zero_hits / n_all, 4),
+        "flipped_zero_context_accuracy": variants["flipped"]["zero_context_accuracy"],
+        "flipped_cls_v2_intrinsic_accuracy": variants["flipped"]["cls_v2_intrinsic_accuracy"],
+        "cls_vs_full_agreement": (round(total_agree_hits / total_full_avail, 4) if total_full_avail else None),
+        "mean_next_token_kl_nats": (round(statistics.mean(all_kls), 6) if all_kls else None),
+        "polarity_flip_sensitivity": {
+            "total_polarity_flips": 2,
+            "cls_v2_intrinsic_flips_detected": cls_flips,
+            "full_kv_flips_detected": full_flips,
+        },
+        "prefill_plus_materialize_ms": round(total_cls_ms, 3),
+        "register_bytes": last_reg_bytes,
+        "physical_tensor_bytes": last_phys_bytes,
+        "cls_peak_vram_bytes": last_peak_vram,
+        "variants": variants,
+        "probes": all_probes,
     }
-    del sess, reg, full_pre
-    _cleanup_device(device)
     return out
 
 
@@ -2724,15 +2866,24 @@ def run_benchmark_suite(args: argparse.Namespace) -> Dict[str, Any]:
     framing = build_chat_framing(tokenizer)
     stop_ids = get_stop_token_ids(model, tokenizer)
 
+    salience_mode = str(getattr(args, "salience_mode", "hybrid") or "hybrid")
     cls_cfg = CLSV2Config(
         budget_bytes=int(args.budget_bytes),
+        salience_mode=salience_mode,
         ttt_steps=int(args.ttt_steps),
         chunk_size=chunk_size,
-        chunk_overlap=32,
+        chunk_overlap=64 if salience_mode == "intrinsic" else 32,
         session_cache_kv=True,
         kv_quant_bits=int(args.kv_quant_bits),
     )
     engine = CLSV2Engine(cls_cfg)
+    if salience_mode == "intrinsic":
+        def _forbid_suite_plugins(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError(
+                "SiteTableExtractor.extract() MUST NOT be called when --salience-mode=intrinsic!"
+            )
+
+        engine.router.site_extractor.extract = _forbid_suite_plugins  # type: ignore[method-assign]
 
     t_all0 = time.perf_counter()
     suite_outputs: Dict[str, Any] = {}
@@ -2890,6 +3041,8 @@ def run_benchmark_suite(args: argparse.Namespace) -> Dict[str, Any]:
         },
         "cls_v2_config": {
             "budget_bytes": int(cls_cfg.budget_bytes),
+            "salience_mode": str(cls_cfg.salience_mode),
+            "zero_regex_enforced": bool(cls_cfg.salience_mode == "intrinsic"),
             "chunk_size": int(cls_cfg.chunk_size),
             "ttt_steps": int(cls_cfg.ttt_steps),
             "kv_quant_bits": int(cls_cfg.kv_quant_bits),
@@ -2953,6 +3106,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Optional explicit cap above which full_kv baseline is skipped instead of attempting GPU alloc",
+    )
+    p.add_argument(
+        "--salience-mode",
+        choices=("hybrid", "intrinsic"),
+        default="hybrid",
+        help="Hippocampus salience mode: 'hybrid' (neurosymbolic: intrinsic + plugins) or 'intrinsic' (pure neural, 0 regex/AST)",
     )
     p.add_argument("--budget-bytes", type=int, default=DEFAULT_BUDGET_BYTES)
     p.add_argument("--chunk-size", type=int, default=None)

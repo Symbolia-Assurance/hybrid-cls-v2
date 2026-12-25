@@ -8,36 +8,56 @@
 
 > **Implementation Paper:** [Compiled PDF (`paper.pdf`)](paper.pdf) · [Markdown (`paper/PAPER.md`)](paper/PAPER.md) · [LaTeX Source (`paper/paper.tex`)](paper/paper.tex) · [High-Res Figures (`assets/`)](assets/)
 
-**Constant `27.19 MiB` serving state from `4k` to `128k` tokens on a live 35B model (`Qwen4-35B-A3B`) on a single 48 GB NVIDIA L40S GPU — `100.0%` end-to-end generative parity on RULER (`4k→64k`), Legal Contracts + `update_diff()` (`16k`/`32k`, `16.16x` speedup), Zero-Regex French + SQL (`salience_mode="intrinsic"`, `KL = 0.0028`), and Fail-Closed Code Q&A (`0` silent false passes), with `35.53 GiB ± 2.5 MiB` flat VRAM and `341.3 ms` generative query p50 (`0.951x` of Full KV).**
+**Constant `27.19 MiB` serving state from `4k` to `128k` tokens on a live 35B model (`Qwen4-35B-A3B`) on a single 48 GB NVIDIA L40S GPU — `100.0%` end-to-end generative parity in both Pure-Neural Zero-Regex (`salience_mode="intrinsic"`: `16/16` Legal Contracts + `16.48x` `update_diff`, `6/6` Original & Flipped French/SQL with `0%` zero-ctx on flipped, `4/4` 3-Hop `4k→64k`) and Neurosymbolic Hybrid (`salience_mode="hybrid"`: `16/16` RULER `4k→64k`, `16/16` Legal Contracts, `100%` fail-closed Code Q&A with `0` silent false passes), with `35.53 GiB ± 2.5 MiB` flat VRAM and `341.3 ms` generative query p50 (`0.951x` of Full KV).**
 
 `hybrid_cls_v2` is a domain-general, zero-proprietary-dependency PyTorch + optional pure-std Rust implementation of **Hybrid Complementary Learning Systems v2 (CLS-v2)**: a universal **O(1)** constant-memory serving register for any long-context LLM workload — **coding & autonomous AI agents**, **long-document & multilingual Q&A** (legal contracts, financial filings, SQL/IAM policies, clinical notes, research corpora), **16 GB consumer laptops & local AI**, and **high-assurance systems**. It collapses linear **O(L)** KV-cache growth into:
 - a trust-region-bounded fast-weight **Neocortex** (**≥ 90%** of budget `B`),
-- a **Zero-Regex Minimal Domain-General Semantic Hippocampus** (**≤ 10%** of `B`, materialized to INT4/INT8 KV once per session) with optional pluggable structural extractors,
+- a **Neurosymbolic Hippocampus** (**≤ 10%** of `B`, materialized to INT4/INT8 KV once per session) supporting both **Pure Neural (`intrinsic`, `0` regexes)** and **Neurosymbolic Hybrid (`hybrid`, optional plugins)** modes,
 - a **3-Regime Ambient Noise Gate**, and
 - a calibrated fail-closed **Whole-Symbol `SPILL` Boundary** past the Shannon capacity cliff `L*`.
+
+### Neurosymbolic Hippocampus: Two Explicit Modes (`intrinsic` vs. `hybrid`)
+
+Hybrid CLS-v2 deliberately separates **learned neural compression** from **deterministic symbolic primitives** instead of pretending one mechanism solves everything:
+
+- **Pure Neural (`salience_mode="intrinsic"` — `0` regexes, `0` AST):** Selects Hippocampus spans purely from Stage 1's already-computed next-token probability distribution (`+0.0415%` FLOPs: multi-scale excess surprisal, bimodal/oligomodal decision-fork geometry, and violated-expectation ratio). Generalizes across arbitrary languages and domains (French, German, SQL, clinical notes, contracts, code) with zero hand-written rules.
+- **Neurosymbolic Hybrid (`salience_mode="hybrid"` — default):** Combines that pure-neural core with optional, pluggable `O(L)` deterministic extractors (`SiteTableExtractor` for code, `DocumentSalienceExtractor` for structured documents, or your own parser) plus the deterministic `128 B` Whole-Symbol Bloom `SPILL` boundary. Where explicit schemas exist, symbolic anchors give hard structural guarantees (lifting dense synthetic MK-NIAH raw recall from `56.25%` → `100.0%` with `0` escalations); where schemas don't exist, the pure-neural core handles the rest.
+
+Both modes are benchmarked side-by-side below on live `48 GB L40S` silicon (pure-intrinsic runs monkey-patch `_forbid_plugins` at runtime so zero regex/AST code can execute).
 
 ![Hybrid CLS-v2 4-Stage Architecture](docs/figures/fig1_architecture_cls_v2.svg)
 
 ---
 
-## Live 48 GB NVIDIA L40S End-to-End Generative Parity (`v0.4.0`, `Qwen4-35B-A3B-TableFree`)
+## Live 48 GB NVIDIA L40S End-to-End Generative Parity (`v0.5.0`, `Qwen4-35B-A3B-TableFree`)
 
-Measured live on a single 48 GB NVIDIA L40S GPU (`max_new_tokens=24`, `enable_thinking=False`, `budget_bytes=32 MiB`, strictly flat **`27.19 MiB` / `28,515,492 B`** register, `502.8 s` total wall time, `fla 0.5.1` active without compiled `causal_conv1d`/`flash_attn`). Machine-readable receipt: [`benchmarks/results/l40s_generative_parity_results.json`](benchmarks/results/l40s_generative_parity_results.json).
+Measured live on a single 48 GB NVIDIA L40S GPU (`max_new_tokens=24`, `enable_thinking=False`, `budget_bytes=32 MiB`, strictly flat **`27.19 MiB` / `28,515,492 B`** register, `fla 0.5.1` active without compiled `causal_conv1d`/`flash_attn`).
 
-| Suite & Domain | Context `L` | CLS-v2 Register | Full KV Size | CLS-v2 Exact Match | Full KV Match | Zero-Ctx Match | CLS vs. Full Agree | Next-Token KL | Key Systems Receipt |
+### 1. Pure Neural Zero-Regex Mode (`salience_mode="intrinsic"`, `_forbid_plugins` Runtime-Enforced, `0` Regex/AST)
+Machine-readable receipt: [`benchmarks/results/l40s_pure_intrinsic_results.json`](benchmarks/results/l40s_pure_intrinsic_results.json) (`449.4 s` wall time, `document_salience_site_count = 0`).
+
+| Suite & Domain (Pure Neural, `0` Regex) | Context `L` | CLS-v2 Register | Full KV Size | CLS-v2 Exact Match | Full KV Match | Zero-Ctx Match | CLS vs. Full Agree | Next-Token KL | Key Systems Receipt |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **Suite A: RULER MK-NIAH + 3-Hop** | `4k → 64k` | **`27.19 MiB`** *(flat)* | `151.4 → 1,449.0 MB` | **`16/16 (100.0%)`** | `16/16 (100.0%)` | `0/16 (0.0%)` | **`100.0%`** | **`0.0087–0.0172`** | `50.8x` byte ratio (`53.3x` MB/MiB) at `64k` |
+| **Suite C: Legal Contracts + `update_diff`** | `16k` & `32k` | **`27.19 MiB`** *(flat)* | `410.9 / 757.0 MB` | **`16/16 (100.0%)`** | `16/16 (100.0%)` | `0–25%` *(0% post-diff)* | **`100.0%`** | **`0.0067–0.0179`** | **`0` regexes, `0` escalations**; `update_diff` **`882.6 ms` (`16.48x`)** at `32k` |
+| **Suite E: French + SQL (Orig. & Flipped)** | `16,384` | **`27.19 MiB`** *(flat)* | `410.9 MB` | **`6/6 (100.0%)`** *(3/3 orig + **3/3 flipped**)* | `6/6 (100.0%)` | `66.7%` orig / **`0.0%` flipped** | **`100.0%`** | **`0.00492`** | **`2/2` polarity flips** (`No→Yes`, `DENY→ALLOW`) + `FR-9184-42K`; `0` escalations |
+| **Suite A: RULER 3-Hop + MK-NIAH** | `4k → 64k` | **`27.19 MiB`** *(flat)* | `151.4 → 1,449.0 MB` | **`4/4 (100%)` 3-Hop** · `9/16 (56.3%)` raw / **`16/16` E2E** | `16/16 (100.0%)` | `0/16 (0.0%)` | `56.3%` raw / **`100%` E2E** | `0.006–0.017` *(retained)* | **`7/7` evictions caught fail-closed** (`CAPACITY_EXCEEDED`, `0` hallucinations) |
+
+### 2. Neurosymbolic Hybrid Mode (`salience_mode="hybrid"`, Intrinsic Core + Optional Deterministic Plugins)
+Machine-readable receipt: [`benchmarks/results/l40s_generative_parity_results.json`](benchmarks/results/l40s_generative_parity_results.json) (`502.8 s` wall time).
+
+| Suite & Domain (Neurosymbolic Hybrid) | Context `L` | CLS-v2 Register | Full KV Size | CLS-v2 Exact Match | Full KV Match | Zero-Ctx Match | CLS vs. Full Agree | Next-Token KL | Key Systems Receipt |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **Suite A: RULER MK-NIAH + 3-Hop** | `4k → 64k` | **`27.19 MiB`** *(flat)* | `151.4 → 1,449.0 MB` | **`16/16 (100.0%)`** | `16/16 (100.0%)` | `0/16 (0.0%)` | **`100.0%`** | **`0.0087–0.0172`** | `50.8x` byte ratio at `64k`; symbolic anchors lift MK-NIAH `56.3% → 100%` (`0` spills) |
 | **Suite B: Code Q&A + Logic Flips** | `16,384` | `27.19 MiB` | `410.9 MB` | `75%` raw / **`100%` E2E** | `8/8 (100.0%)` | `37.5%` | **`100.0%` E2E** | `0.6327` | `3/3` flips E2E; exact 24-char key; `0` silent false passes |
 | **Suite C: Legal Contracts + `update_diff`** | `16k` & `32k` | **`27.19 MiB`** *(flat)* | `410.9 / 757.0 MB` | **`16/16 (100.0%)`** | `16/16 (100.0%)` | `0–25%` | **`100.0%`** | **`0.0078–0.0164`** | `0` escalations; `update_diff` **`892 ms` (`16.16x`)** at `32k` |
-| **Suite E: Zero-Regex French + SQL** | `16,384` | **`27.19 MiB`** | `410.9 MB` | **`3/3 (100.0%)`** | `3/3 (100.0%)` | `66.7%` | **`100.0%`** | **`0.00279`** | **`salience_mode="intrinsic"` (`0` regex/AST)**, `4.81 s` |
 | **Suite D: Latency & Throughput** | `16,384` | `27.19 MiB` | `410.9 MB` | **`341.3 ms` p50** | `324.5 ms` p50 | — | **`0.951x`** *(within 5%)* | — | `materialize 281 ms`, `prefill 1,740 tok/s`, `update_diff 870 ms (10.8x)` |
 
 ![Live 48 GB L40S 35B Generative Parity and Online-TTT Trust-Region Law](docs/figures/fig5_l40s_35b_generative_parity.svg)
 
-### Two Key Systems Breakthroughs in `v0.4.0`
+### Two Key Systems Breakthroughs (`v0.4.0`–`v0.5.0`)
 
 1. **The Online-TTT Trust-Region & Synaptic Habituation Law (`neocortex.py`):** On live 35B `32k`/`64k` RULER and `16k`/`32k` repetitive contracts, naive unscaled AdamW at fixed `lr=3e-3` caused `||ΔW||_F` to grow with `L` (`KL = 2.94–11.56`, `0%` accuracy boilerplate parroting, `2,132 ms` runaway decode despite `100%` Hippocampus span retention). Combining (i) length-invariant effective LR (`eff_lr = lr0 * min(1, 4 / n_active_chunks)`), (ii) biological synaptic habituation (ephemeral 8-token shingle novelty skip + low-loss skip + AdamW step-LR modulation), and (iii) an exact `O(r²(d_in + d_out))` per-module Frobenius trust-region clamp (`||scale * (B @ A)||_F <= 0.15` via Gram trace) collapsed next-token KL by **`171x–710x`** (`0% → 100.0%` at `32k`/`64k`), cut query p50 **`6.25x`** (`2,132 → 341.3 ms`), and lifted prefill throughput **`+22%`** (`1,429 → 1,740 tok/s`).
-2. **Zero-Regex Minimal Domain-General Semantic Hippocampus (`semantic_salience.py`):** Operating purely on Stage 1's already-computed next-token probabilities (`torch.topk(probs, k=4)`, **`+0.0415%` FLOPs**, **0 regexes, 0 AST**), our 3-channel model-intrinsic detector (multi-scale cold-start-safe excess surprisal + bimodal/oligomodal decision-fork geometry + violated-expectation ratio) scores **`24/24 (100.0%)`** across 6 domains on `Qwen/Qwen2.5-0.5B` (**`13/13 (100%)`** on novel SQL/clinical/French/German vs. `15/24 (62.5%)` / `6/13 (46.2%)` for hand-crafted plugins alone) and **`3/3 (100.0%)` (`KL = 0.00279`)** live on 35B French + SQL (`Suite E`).
+2. **Neurosymbolic Hippocampus & Zero-Regex Intrinsic Core (`semantic_salience.py`):** Operating purely on Stage 1's already-computed next-token probabilities (`torch.topk(probs, k=4)`, **`+0.0415%` FLOPs**, **0 regexes, 0 AST**), our 3-channel model-intrinsic detector (multi-scale cold-start-safe excess surprisal + bimodal/oligomodal decision-fork geometry + violated-expectation ratio) scores **`24/24 (100.0%)`** across 6 domains on `Qwen/Qwen2.5-0.5B` and, live on 35B with `_forbid_plugins` enforced, achieves **`16/16 (100.0%)`** on `16k`/`32k` Legal Contracts + `16.48x` `update_diff()`, **`6/6 (100.0%)`** on Original + Flipped French/SQL (**`0%` zero-context** on flipped `FR-9184-42K`/`Yes`/`ALLOW`, **`2/2`** polarity flips, `KL = 0.00492`), and **`4/4 (100.0%)`** on RULER 3-Hop (`4k→64k`), while Stage 4 catches `7/7` pure-intrinsic MK-NIAH evictions fail-closed (`0` hallucinations) and optional symbolic plugins (`hybrid` mode) eliminate those escalations completely (`16/16 = 100%`).
 
 ---
 

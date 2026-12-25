@@ -103,11 +103,9 @@ _SECRET_NAME_HINT_RE = re.compile(
 )
 _AUTH_GUARD_RE = re.compile(
     r"(?:^|[_\W])(?:auth[a-z0-9_]*|is_admin[a-z0-9_]*|permission[a-z0-9_]*|"
-    r"verify_(?:token|sig|auth|admin|access|post_quantum|pqc|ml_kem|ml_dsa)[a-z0-9_]*|"
-    r"check_(?:access|auth|tls|fips|pqc|perm)[a-z0-9_]*|"
-    r"require_(?:auth|role|admin)[a-z0-9_]*|rbac|jwt|csrf|"
-    r"forbid\s*\(\s*unsafe_code\s*\)|"
-    r"ml_kem|ml_dsa|slh_dsa|dilithium|kyber|pqc|post_quantum|fips)(?:$|[_\W])",
+    r"verify_[a-z0-9_]+|check_[a-z0-9_]+|require_[a-z0-9_]+|"
+    r"rbac|jwt|csrf|oauth|hmac|encrypt|decrypt|cipher|tls|ssl|"
+    r"forbid\s*\(\s*unsafe_code\s*\))(?:$|[_\W])",
     re.IGNORECASE,
 )
 _BRANCH_PRED_RE = re.compile(
