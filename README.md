@@ -1,6 +1,6 @@
 # Hybrid CLS-v2: $O(1)$ Constant-Memory KV-Cache & Fast-Weight Prefill
 
-[![License: MIT-NC](https://img.shields.io/badge/License-MIT--NC-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 [![Paper: PDF](https://img.shields.io/badge/Paper-PDF-red.svg)](paper.pdf)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![PyTorch 2.2+](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](pyproject.toml)
@@ -161,4 +161,4 @@ Hybrid CLS-v2 was built at **Symbolia** and is deployed in Symbolia's **Assure**
 
 ## License
 
-Released under the **MIT Non-Commercial License (MIT-NC)** — see [`LICENSE`](LICENSE). Academic research, personal use, open evaluation, and educational use are expressly permitted; commercial use requires a separate written commercial license from Symbolia.
+Released under the **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)** — see [`LICENSE`](LICENSE). Permissive MIT-style rights (use, copy, modify, merge, publish, distribute, sublicense, and/or sell, including commercial and research use) are granted to everyone except Excluded Parties as defined in Section 2 of [`LICENSE`](LICENSE).

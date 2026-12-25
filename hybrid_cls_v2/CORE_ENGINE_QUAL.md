@@ -1,6 +1,6 @@
 # Hybrid CLS-v2 Core Engine Qualification (`CORE_ENGINE_QUAL.md`)
 
-> **Package:** `hybrid_cls_v2` v1.0.0 (`LICENSE-MIT-NC`)  
+> **Package:** `hybrid_cls_v2` v1.0.0 (`LICENSE-MITNC-1.0`)  
 > **Architecture:** 4-Stage Complementary Learning Systems v2 ($O(1)$ Constant-Memory KV-Cache + Fast-Weight Prefill)  
 > **Target Model Architecture:** Hybrid Gated DeltaNet (3:1) + Grouped-Query Attention (GQA) + Sparse MoE (`Qwen4-35B-A3B` 7 LoRA targets + FP32 router/gate discipline)  
 > **Verification Host:** Linux x86_64 CPU (`PyTorch 2.16.0+cpu`, `NumPy 2.5.5`, `pytest 9.2.0`, `rustc`/`cargo`, `OMP_NUM_THREADS=6`)
@@ -54,14 +54,14 @@ Measured on `4`-layer hybrid Gated DeltaNet (3:1) + GQA + 4-expert Sparse MoE mo
   - `spill_boundary.py` (`WholeSymbolSpillBoundary`, `SpillDecision`, `normalize_symbol`)
   - `engine.py` (`CLSV2Engine`, `CLSV2Register`, `CLSV2Session`, `CLSV2QueryResult`, `measure_physical_tensor_bytes`)
   - `model_compat.py` (`Qwen4HybridMiniConfig`, `Qwen4HybridMiniModel`, HuggingFace/custom KV compatibility)
-  - `__init__.py`, `pyproject.toml`, `README.md`, `LICENSE-MIT-NC`
+  - `__init__.py`, `pyproject.toml`, `README.md`, `LICENSE-MITNC-1.0`
 - **Optional Pure-Std Rust Fast Helper (`hybrid_cls_v2/rust_fast/`):**
   - `#![forbid(unsafe_code)]`, zero external crate dependencies (`WholeSymbolBloom`, `window_integral_excess`, `flanking_ambient_noise_mask`).
   - `cargo test`: **`3 passed; 0 failed`** (`0.24 s`).
 - **Python Test Suite (`hybrid_cls_v2/tests/test_hybrid_cls_v2.py`):**
   - `pytest -v`: **`13 passed; 0 failed`** (`174.62 s` under shared Linux CPU contention, `OMP_NUM_THREADS=6`, `nice -n 15`).
 - **MIT-NC Publication Hygiene:**
-  - Verified `0` secrets/tokens/IPs, `0` internal paths, `0` proprietary dependencies, and valid `LICENSE-MIT-NC`.
+  - Verified `0` secrets/tokens/IPs, `0` internal paths, `0` proprietary dependencies, and valid `LICENSE-MITNC-1.0`.
 
 ---
 

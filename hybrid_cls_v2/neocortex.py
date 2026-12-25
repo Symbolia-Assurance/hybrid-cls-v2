@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-MIT-NC
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Stage 2: Neocortex Fast Weights (>= 90% of B) + FP32 Router Master Guard.
 
 Implements:

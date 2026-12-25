@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-MIT-NC
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Unified Hybrid CLS-v2 Engine: O(1) Constant-Memory Prefill, Session Materialization & Query.
 
 Wires all 4 stages cleanly:

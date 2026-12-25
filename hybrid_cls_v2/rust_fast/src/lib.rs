@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MIT-NC
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #![forbid(unsafe_code)]
 
 //! Pure-`std` zero-dependency Rust fast kernels for Hybrid CLS-v2:
