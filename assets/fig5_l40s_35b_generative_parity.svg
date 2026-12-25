@@ -1,0 +1,192 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Live 48 GB L40S 35B End-to-End Generative Parity &amp; Online-TTT Trust-Region Law</title>
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <pattern id="e2eHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="#064E3B"/>
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#34D399" stroke-width="2.6"/>
+    </pattern>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="44" y="28" width="166" height="26" rx="13" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="127" y="45" fill="#34D399" font-size="11.5" font-weight="700" letter-spacing="0.8" text-anchor="middle">V0.4.0 LIVE PARITY</text>
+  <text x="224" y="49" fill="#F8FAFC" font-size="25" font-weight="800">Live 48 GB L40S 35B Generative Parity &amp; Trust-Region Law</text>
+  <text x="44" y="77" fill="#94A3B8" font-size="13.5">gr0010/Qwen4-35B-A3B-TableFree · 27.19 MiB flat O(1) register · max_new_tokens=24 · enable_thinking=False · 502.8 s live sweep</text>
+  <line x1="44" y1="92" x2="1556" y2="92" stroke="#334155" stroke-width="1"/>
+  <rect x="44" y="110" width="804" height="660" rx="12" fill="#111827" stroke="#334155" stroke-width="1.2"/>
+  <text x="68" y="144" fill="#F8FAFC" font-size="17.5" font-weight="800">A. Live 35B End-to-End Generative Accuracy (5 Suites)</text>
+  <text x="68" y="165" fill="#94A3B8" font-size="12.5">Exact generated match: Hybrid CLS-v2 (27.19 MiB) vs. Full KV vs. Zero-Context (0 B)</text>
+  <line x1="274.0" y1="188" x2="274.0" y2="678" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="274.0" y="698" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">0%</text>
+  <line x1="360.0" y1="188" x2="360.0" y2="678" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="360.0" y="698" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">25%</text>
+  <line x1="446.0" y1="188" x2="446.0" y2="678" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="446.0" y="698" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">50%</text>
+  <line x1="532.0" y1="188" x2="532.0" y2="678" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="532.0" y="698" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">75%</text>
+  <line x1="618.0" y1="188" x2="618.0" y2="678" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="618.0" y="698" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">100%</text>
+  <text x="260" y="219.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">RULER MK-NIAH + 3-Hop</text>
+  <text x="260" y="236.0" fill="#94A3B8" font-size="11" text-anchor="end">L = 4k (4 probes)</text>
+  <rect x="274.0" y="203.5" width="344.0" height="13.0" rx="3" fill="#10B981"/>
+  <rect x="274.0" y="219.5" width="344.0" height="10.0" rx="2.5" fill="#38BDF8" fill-opacity="0.80"/>
+  <rect x="274.0" y="232.5" width="3.0" height="10.0" rx="2.5" fill="#64748B" fill-opacity="0.85"/>
+  <text x="283.0" y="241.0" fill="#94A3B8" font-size="10" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">0%</text>
+  <text x="634.0" y="219.0" fill="#34D399" font-size="11.5" font-weight="700">100% / 100% Full KV</text>
+  <text x="634.0" y="236.0" fill="#94A3B8" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">KL = 0.0087 nats</text>
+  <line x1="64" y1="258.0" x2="828" y2="258.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="260" y="289.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">RULER MK-NIAH + 3-Hop</text>
+  <text x="260" y="306.0" fill="#94A3B8" font-size="11" text-anchor="end">L = 16k (4 probes)</text>
+  <rect x="274.0" y="273.5" width="344.0" height="13.0" rx="3" fill="#10B981"/>
+  <rect x="274.0" y="289.5" width="344.0" height="10.0" rx="2.5" fill="#38BDF8" fill-opacity="0.80"/>
+  <rect x="274.0" y="302.5" width="3.0" height="10.0" rx="2.5" fill="#64748B" fill-opacity="0.85"/>
+  <text x="283.0" y="311.0" fill="#94A3B8" font-size="10" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">0%</text>
+  <text x="634.0" y="289.0" fill="#34D399" font-size="11.5" font-weight="700">100% / 100% Full KV</text>
+  <text x="634.0" y="306.0" fill="#94A3B8" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">KL = 0.0107 nats</text>
+  <line x1="64" y1="328.0" x2="828" y2="328.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="260" y="359.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">RULER MK-NIAH + 3-Hop</text>
+  <text x="260" y="376.0" fill="#94A3B8" font-size="11" text-anchor="end">L = 32k (4 probes)</text>
+  <rect x="274.0" y="343.5" width="344.0" height="13.0" rx="3" fill="#10B981"/>
+  <rect x="274.0" y="359.5" width="344.0" height="10.0" rx="2.5" fill="#38BDF8" fill-opacity="0.80"/>
+  <rect x="274.0" y="372.5" width="3.0" height="10.0" rx="2.5" fill="#64748B" fill-opacity="0.85"/>
+  <text x="283.0" y="381.0" fill="#94A3B8" font-size="10" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">0%</text>
+  <text x="634.0" y="359.0" fill="#34D399" font-size="11.5" font-weight="700">100% / 100% Full KV</text>
+  <text x="634.0" y="376.0" fill="#94A3B8" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">KL = 0.0172 nats</text>
+  <line x1="64" y1="398.0" x2="828" y2="398.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="260" y="429.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">RULER MK-NIAH + 3-Hop</text>
+  <text x="260" y="446.0" fill="#94A3B8" font-size="11" text-anchor="end">L = 64k (4 probes)</text>
+  <rect x="274.0" y="413.5" width="344.0" height="13.0" rx="3" fill="#10B981"/>
+  <rect x="274.0" y="429.5" width="344.0" height="10.0" rx="2.5" fill="#38BDF8" fill-opacity="0.80"/>
+  <rect x="274.0" y="442.5" width="3.0" height="10.0" rx="2.5" fill="#64748B" fill-opacity="0.85"/>
+  <text x="283.0" y="451.0" fill="#94A3B8" font-size="10" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">0%</text>
+  <text x="634.0" y="429.0" fill="#34D399" font-size="11.5" font-weight="700">27.2 vs 1,382 MiB (50.8×)</text>
+  <text x="634.0" y="446.0" fill="#94A3B8" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">KL = 0.0119 nats</text>
+  <line x1="64" y1="468.0" x2="828" y2="468.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="260" y="499.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">Legal Contracts + Diff</text>
+  <text x="260" y="516.0" fill="#94A3B8" font-size="11" text-anchor="end">16k &amp; 32k (16 probes)</text>
+  <rect x="274.0" y="483.5" width="344.0" height="13.0" rx="3" fill="#10B981"/>
+  <rect x="274.0" y="499.5" width="344.0" height="10.0" rx="2.5" fill="#38BDF8" fill-opacity="0.80"/>
+  <rect x="274.0" y="512.5" width="43.0" height="10.0" rx="2.5" fill="#64748B" fill-opacity="0.85"/>
+  <text x="323.0" y="521.0" fill="#94A3B8" font-size="10" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">0–25%</text>
+  <text x="634.0" y="499.0" fill="#34D399" font-size="11.5" font-weight="700">892 ms diff (16.2× @32k)</text>
+  <text x="634.0" y="516.0" fill="#94A3B8" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">KL = 0.0078–0.0164</text>
+  <line x1="64" y1="538.0" x2="828" y2="538.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="260" y="569.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">Zero-Regex FR + SQL</text>
+  <text x="260" y="586.0" fill="#94A3B8" font-size="11" text-anchor="end">16k intrinsic (0 regex)</text>
+  <rect x="274.0" y="553.5" width="344.0" height="13.0" rx="3" fill="#10B981"/>
+  <rect x="274.0" y="569.5" width="344.0" height="10.0" rx="2.5" fill="#38BDF8" fill-opacity="0.80"/>
+  <rect x="274.0" y="582.5" width="229.4" height="10.0" rx="2.5" fill="#64748B" fill-opacity="0.85"/>
+  <text x="509.4" y="591.0" fill="#94A3B8" font-size="10" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">66.7%</text>
+  <text x="634.0" y="569.0" fill="#34D399" font-size="11.5" font-weight="700">3/3 exact · 0 regex/AST</text>
+  <text x="634.0" y="586.0" fill="#94A3B8" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">KL = 0.0028 nats</text>
+  <line x1="64" y1="608.0" x2="828" y2="608.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="260" y="639.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">Multi-File Code Q&amp;A</text>
+  <text x="260" y="656.0" fill="#94A3B8" font-size="11" text-anchor="end">16k clean+defect (8)</text>
+  <rect x="274.0" y="623.5" width="258.0" height="13.0" rx="3" fill="#10B981"/>
+  <rect x="532.0" y="623.5" width="86.0" height="13.0" rx="3" fill="url(#e2eHatch)" stroke="#34D399" stroke-width="1"/>
+  <rect x="274.0" y="639.5" width="344.0" height="10.0" rx="2.5" fill="#38BDF8" fill-opacity="0.80"/>
+  <rect x="274.0" y="652.5" width="129.0" height="10.0" rx="2.5" fill="#64748B" fill-opacity="0.85"/>
+  <text x="409.0" y="661.0" fill="#94A3B8" font-size="10" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">37.5%</text>
+  <text x="634.0" y="639.0" fill="#34D399" font-size="11.5" font-weight="700">75% raw · 100% E2E SPILL</text>
+  <text x="634.0" y="656.0" fill="#94A3B8" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">0 silent false passes</text>
+  <rect x="64" y="716" width="764" height="38" rx="8" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <rect x="80" y="729" width="16" height="11" rx="2.5" fill="#10B981"/>
+  <text x="102" y="739" fill="#34D399" font-size="11.8" font-weight="700">CLS-v2 Raw (27.19 MiB)</text>
+  <rect x="268" y="729" width="16" height="11" rx="2.5" fill="url(#e2eHatch)" stroke="#34D399" stroke-width="1"/>
+  <text x="290" y="739" fill="#CBD5E1" font-size="11.8">Fail-Closed E2E SPILL</text>
+  <rect x="456" y="729" width="16" height="11" rx="2.5" fill="#38BDF8" fill-opacity="0.80"/>
+  <text x="478" y="739" fill="#CBD5E1" font-size="11.8">Full KV Baseline</text>
+  <rect x="608" y="729" width="16" height="11" rx="2.5" fill="#64748B"/>
+  <text x="630" y="739" fill="#94A3B8" font-size="11.8">Zero-Context (0 B)</text>
+  <rect x="872" y="110" width="684" height="660" rx="12" fill="#111827" stroke="#334155" stroke-width="1.2"/>
+  <text x="896" y="144" fill="#F8FAFC" font-size="17.5" font-weight="800">B. Online-TTT Trust-Region &amp; Habituation Law</text>
+  <text x="896" y="165" fill="#94A3B8" font-size="12.5">Live 35B KL(P_full || P_CLS) [nats, log10 scale, lower is better] — Before vs. After</text>
+  <line x1="1007.8" y1="198" x2="1007.8" y2="606" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="1007.8" y="626" fill="#94A3B8" font-size="11" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">0.005</text>
+  <line x1="1068.5" y1="198" x2="1068.5" y2="606" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="1068.5" y="626" fill="#94A3B8" font-size="11" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">0.02</text>
+  <line x1="1139.1" y1="198" x2="1139.1" y2="606" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="1139.1" y="626" fill="#94A3B8" font-size="11" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">0.1</text>
+  <line x1="1209.6" y1="198" x2="1209.6" y2="606" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="1209.6" y="626" fill="#94A3B8" font-size="11" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">0.5</text>
+  <line x1="1270.3" y1="198" x2="1270.3" y2="606" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="1270.3" y="626" fill="#94A3B8" font-size="11" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">2.0</text>
+  <line x1="1340.9" y1="198" x2="1340.9" y2="606" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="1340.9" y="626" fill="#94A3B8" font-size="11" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">10.0</text>
+  <line x1="1068.5" y1="192" x2="1068.5" y2="608" stroke="#10B981" stroke-opacity="0.45" stroke-width="1.4" stroke-dasharray="5,4"/>
+  <text x="1072.5" y="188" fill="#34D399" font-size="10.5" font-weight="700">~0.02 nats parity band</text>
+  <text x="986" y="236.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">RULER 4k</text>
+  <rect x="998.0" y="214.5" width="137.4" height="14" rx="3.5" fill="#F43F5E" fill-opacity="0.85"/>
+  <text x="1142.4" y="225.5" fill="#FDA4AF" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">0.092</text>
+  <rect x="998.0" y="234.5" width="34.1" height="14" rx="3.5" fill="#10B981"/>
+  <text x="1039.1" y="245.5" fill="#34D399" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">0.0087</text>
+  <rect x="1468.0" y="220.0" width="68.0" height="24.0" rx="12.0" fill="#1E293B" stroke="#38BDF8" stroke-width="1"/>
+  <text x="1502.0" y="236.0" fill="#38BDF8" font-size="11.5" font-weight="700" text-anchor="middle">-10.6×</text>
+  <line x1="892" y1="266.0" x2="1536" y2="266.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="986" y="304.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">RULER 16k</text>
+  <rect x="998.0" y="282.5" width="220.5" height="14" rx="3.5" fill="#F43F5E" fill-opacity="0.85"/>
+  <text x="1225.5" y="293.5" fill="#FDA4AF" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">0.613</text>
+  <rect x="998.0" y="302.5" width="43.1" height="14" rx="3.5" fill="#10B981"/>
+  <text x="1048.1" y="313.5" fill="#34D399" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">0.0107</text>
+  <rect x="1468.0" y="288.0" width="68.0" height="24.0" rx="12.0" fill="#1E293B" stroke="#38BDF8" stroke-width="1"/>
+  <text x="1502.0" y="304.0" fill="#38BDF8" font-size="11.5" font-weight="700" text-anchor="middle">-57.5×</text>
+  <line x1="892" y1="334.0" x2="1536" y2="334.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="986" y="372.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">RULER 32k</text>
+  <rect x="998.0" y="350.5" width="289.2" height="14" rx="3.5" fill="#F43F5E" fill-opacity="0.85"/>
+  <text x="1294.2" y="361.5" fill="#FDA4AF" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">2.941 (0%)</text>
+  <rect x="998.0" y="370.5" width="63.9" height="14" rx="3.5" fill="#10B981"/>
+  <text x="1068.9" y="381.5" fill="#34D399" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">0.0172 (100%)</text>
+  <rect x="1468.0" y="356.0" width="68.0" height="24.0" rx="12.0" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="1502.0" y="372.0" fill="#34D399" font-size="11.5" font-weight="700" text-anchor="middle">-171×</text>
+  <line x1="892" y1="402.0" x2="1536" y2="402.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="986" y="440.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">RULER 64k</text>
+  <rect x="998.0" y="418.5" width="305.9" height="14" rx="3.5" fill="#F43F5E" fill-opacity="0.85"/>
+  <text x="1310.9" y="429.5" fill="#FDA4AF" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">4.296 (0%)</text>
+  <rect x="998.0" y="438.5" width="47.8" height="14" rx="3.5" fill="#10B981"/>
+  <text x="1052.8" y="449.5" fill="#34D399" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">0.0119 (100%)</text>
+  <rect x="1468.0" y="424.0" width="68.0" height="24.0" rx="12.0" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="1502.0" y="440.0" fill="#34D399" font-size="11.5" font-weight="700" text-anchor="middle">-361×</text>
+  <line x1="892" y1="470.0" x2="1536" y2="470.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="986" y="508.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">Contract 16k</text>
+  <rect x="998.0" y="486.5" width="332.8" height="14" rx="3.5" fill="#F43F5E" fill-opacity="0.85"/>
+  <text x="1337.8" y="497.5" fill="#FDA4AF" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">7.946 (0%)</text>
+  <rect x="998.0" y="506.5" width="46.7" height="14" rx="3.5" fill="#10B981"/>
+  <text x="1051.7" y="517.5" fill="#34D399" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">0.0116 (100%)</text>
+  <rect x="1468.0" y="492.0" width="68.0" height="24.0" rx="12.0" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="1502.0" y="508.0" fill="#34D399" font-size="11.5" font-weight="700" text-anchor="middle">-688×</text>
+  <line x1="892" y1="538.0" x2="1536" y2="538.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="986" y="576.0" fill="#F8FAFC" font-size="12.5" font-weight="700" text-anchor="end">Contract 32k</text>
+  <rect x="998.0" y="554.5" width="349.2" height="14" rx="3.5" fill="#F43F5E" fill-opacity="0.85"/>
+  <text x="1354.2" y="565.5" fill="#FDA4AF" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">11.559 (0%)</text>
+  <rect x="998.0" y="574.5" width="61.6" height="14" rx="3.5" fill="#10B981"/>
+  <text x="1066.6" y="585.5" fill="#34D399" font-size="10.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">0.0163 (100%)</text>
+  <rect x="1468.0" y="560.0" width="68.0" height="24.0" rx="12.0" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="1502.0" y="576.0" fill="#34D399" font-size="11.5" font-weight="700" text-anchor="middle">-710×</text>
+  <text x="1192.0" y="648" fill="#94A3B8" font-size="11.5" text-anchor="middle">Next-Token KL Divergence vs. Full KV [nats, log10 scale]</text>
+  <rect x="1308" y="174" width="12" height="10" rx="2" fill="#F43F5E"/>
+  <text x="1326" y="183" fill="#FDA4AF" font-size="11" font-weight="600">Before (Unbounded)</text>
+  <rect x="1444" y="174" width="12" height="10" rx="2" fill="#10B981"/>
+  <text x="1462" y="183" fill="#34D399" font-size="11" font-weight="700">After (v0.4.0)</text>
+  <rect x="892" y="662" width="644" height="92" rx="10" fill="#064E3B" fill-opacity="0.45" stroke="#10B981" stroke-width="1.4"/>
+  <rect x="906.0" y="674.0" width="214.0" height="24.0" rx="12.0" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1"/>
+  <text x="1013.0" y="689.8" fill="#38BDF8" font-size="10.8" font-weight="700" text-anchor="middle">6.25× FASTER WARM QUERY p50</text>
+  <text x="1132" y="691" fill="#F8FAFC" font-size="13" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">2,132 ms → 341.3 ms (0.951× Full KV 324.5 ms)</text>
+  <text x="906" y="717" fill="#CBD5E1" font-size="11.8">Fix: length-invariant LR · synaptic habituation (shingle novelty + low-loss skip) · ||Delta W||_F &lt;= 0.15 clamp.</text>
+  <text x="906" y="738" fill="#94A3B8" font-size="11.5">Eliminates boilerplate parroting at 32k/64k, restores 0% → 100% accuracy, and lifts prefill +22% (1,429 → 1,740 tok/s).</text>
+  <rect x="44.0" y="790" width="366.0" height="74" rx="10" fill="#111827" stroke="#10B981" stroke-width="1.3"/>
+  <text x="62.0" y="822" fill="#10B981" font-size="21" font-weight="800">100.0% Parity</text>
+  <text x="62.0" y="846" fill="#94A3B8" font-size="12">RULER 4k–64k (16/16) · Contracts (16/16)</text>
+  <rect x="426.0" y="790" width="366.0" height="74" rx="10" fill="#111827" stroke="#38BDF8" stroke-width="1.3"/>
+  <text x="444.0" y="822" fill="#38BDF8" font-size="21" font-weight="800">KL = 0.0028 nats</text>
+  <text x="444.0" y="846" fill="#94A3B8" font-size="12">Zero-Regex French+SQL (3/3, 0 regex/AST)</text>
+  <rect x="808.0" y="790" width="366.0" height="74" rx="10" fill="#111827" stroke="#10B981" stroke-width="1.3"/>
+  <text x="826.0" y="822" fill="#10B981" font-size="21" font-weight="800">171×–710× Less KL</text>
+  <text x="826.0" y="846" fill="#94A3B8" font-size="12">0% → 100% Acc via Trust-Region + Habituation</text>
+  <rect x="1190.0" y="790" width="366.0" height="74" rx="10" fill="#111827" stroke="#A78BFA" stroke-width="1.3"/>
+  <text x="1208.0" y="822" fill="#A78BFA" font-size="21" font-weight="800">892 ms update_diff</text>
+  <text x="1208.0" y="846" fill="#94A3B8" font-size="12">16.2× Faster @ 32k · 27.19 MiB Exact Flat</text>
+  <text x="1556" y="886" fill="#94A3B8" font-size="11" text-anchor="end">Source: Live 48 GB NVIDIA L40S l40s_generative_parity_results.json (torch 2.16.0+cu132, fla 0.5.1) · Hybrid CLS-v2 v0.4.0 (MIT-NC)</text>
+</svg>

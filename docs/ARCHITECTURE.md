@@ -21,24 +21,30 @@ Hybrid CLS-v2 exploits this exact partition: it compresses the structured manifo
 ```text
 Input Stream x_{1:L} (chunked O(L))
    │
-   ├─► Stage 1: AmbientSurprisalRouter + Structural Salience (router.py)
+   ├─► Stage 1: AmbientSurprisalRouter + MinimalSemanticSalienceExtractor (router.py, semantic_salience.py)
    │     • 3-Regime Ambient Noise Gate (tau_noise_bpb = 5.5, bpb = min(zlib_bpb, H0))
    │       sheds 100% of sustained random noise, minified JS bundles, and lockfile hashes
    │       while maintaining 0.0% false shedding on clean code and prose.
-   │     • 24-byte sliding window-integral excess surprisal + pluggable structural
-   │       salience extractors:
-   │       - SiteTableExtractor (Python, Rust, TypeScript, JavaScript, Go, lockfiles):
-   │         UUIDs/secrets, guards, branch predicates (>, >=, ==, !=), return literals.
-   │       - DocumentSalienceExtractor (legal, financial, clinical, technical prose):
-   │         exact IDs, dates, monetary/numeric thresholds, negation/constraint clauses.
+   │     • Zero-Regex Minimal Domain-General Semantic Hippocampus (`salience_mode="intrinsic"`,
+   │       +0.0415% FLOPs on Stage-1 probabilities, 0 regex/AST):
+   │       - Axis 1: Cold-start-safe macro (w=24) + micro (w=6) window-integral excess surprisal.
+   │       - Axis 2a: Noise-gated bimodal/oligomodal decision-fork detector F_t (top-4 probs).
+   │       - Axis 2b: Violated-expectation ratio R_t = relu(s_t - 4.0) / max(H_t, 0.25).
+   │     • Optional Pluggable Structural Extractors (`salience_mode="hybrid"`, default):
+   │       - SiteTableExtractor (Python, Rust, TypeScript, JavaScript, Go, lockfiles).
+   │       - DocumentSalienceExtractor (legal, financial, clinical, technical prose).
    │     • Exact O(L) BPE piece-aligned char->token offset mapping (zero offset drift).
    │
    ├─► Stage 2: NeocortexFastWeights (neocortex.py) — >= 90% of budget B
    │     • Fixed-budget INT8/FP8 low-rank Delta W across hybrid attention & DeltaNet
    │       projections: {q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj}.
    │     • FP32 master-weight & autocast-disabled MoE router/gate guard (enforce_fp32_routers).
-   │     • Amortized Hypernetwork Delta W_0 initialization + 1-step chunked Online-TTT
-   │       gradient refinement (strictly O(L), strictly skipping Regime-3 noise chunks).
+   │     • Online-TTT Trust-Region & Synaptic Habituation Law:
+   │       - Length-invariant LR: eff_lr = base_lr * min(1, 4 / max(1, n_active_chunks)).
+   │       - Biological synaptic habituation: ephemeral 8-token shingle novelty skip +
+   │         low-loss chunk skip (< 0.35 nats) + AdamW step-LR modulation.
+   │       - Exact O(r^2(d_in+d_out)) Gram-trace Frobenius clamp ||scale*(B@A)||_F <= 0.15
+   │         after every TTT step and before packing (both prefill() and update_diff()).
    │
    ├─► Stage 3: HippocampusEpisodicStore (hippocampus.py) — <= 10% of budget B
    │     • Bounded episodic store holding salient token spans + AST bindings + recency tail
@@ -89,15 +95,25 @@ Every serialized `CLSV2Register` binds its `neocortex` and `hippocampus` blobs t
 - `window_integral_excess` ($O(L)$ prefix-sum sliding window excess surprisal)
 - `flanking_ambient_noise_mask` (3-regime ambient noise gate)
 
+### 3.6 Zero-Regex Minimal General Hippocampus & Online-TTT Trust-Region Law (`v0.4.0`)
+
+1. **Minimal Domain-General Semantic Hippocampus (`hybrid_cls_v2/semantic_salience.py`):** Uses a single `torch.topk(probs, k=4)` over Stage 1's existing probabilities (`+0.0415%` FLOPs, zero extra forward pass, zero regex/AST):
+   - **Cold-start-safe multi-scale excess surprisal** ($w = 24$ macro, $w = 6$ micro) anchored to $b_t = \min(a_t \cdot \bar{b}_{\text{tok}}, \max(2.0, 1.5 \cdot \text{median}(s_{\neg\text{noise}}) + 0.5))$.
+   - **Bimodal / oligomodal fork detector:** $F_{\text{bi}} = M_2^2 h_2(p_{(2)}/M_2)$, $F_{\text{oligo}} = M_4^3 H(P_{\text{top}4}/M_4)/\log_2 4$, gated by $(1 - \text{is\_noise}_t)\mathbb{I}[H_t \le 3.8 \land p_{(2)} \ge 0.10]$.
+   - **Violated-expectation ratio:** $R_t = (1 - \text{is\_noise}_t)\max(s_t - 4.0, 0)/\max(H_t, 0.25)$ catching confident single-token template contradictions.
+   - **General Recipe:** Use `salience_mode="intrinsic"` out of the box on any unseen language/schema, or `salience_mode="hybrid"` (default) with an optional ~15-line `SiteRecord` plugin for exact Stage-4 Bloom keys and extreme `< 12%` budget tie-breaking.
+2. **Online-TTT Trust-Region & Synaptic Habituation Law (`hybrid_cls_v2/neocortex.py`):** Prevents sequential AdamW updates from drifting base instruction-following or EOS generation on long (`32k–64k`) or repetitive contexts via (i) length-invariant `eff_lr = base_lr * min(1, 4 / n_active_chunks)`, (ii) ephemeral 8-token shingle novelty skip (`< 0.08`) + low-loss skip (`< 0.35`) + direct AdamW step-LR modulation (defeating `m/sqrt(v)` scale invariance), and (iii) an exact $O(r^2(d_{\text{in}}+d_{\text{out}}))$ Gram-trace Frobenius norm clamp $\|\frac{\alpha}{\sqrt{r}} B A\|_F \le 0.15$ applied after every TTT step and before packing across both `prefill()` and `update_diff()`.
+
 ---
 
 ## 4. Module Map
 
 | File | Responsibility |
 |---|---|
-| `hybrid_cls_v2/config.py` | `CLSV2Config`, budget invariants, `DEFAULT_LORA_TARGETS` |
+| `hybrid_cls_v2/config.py` | `CLSV2Config` (incl. `salience_mode`), budget invariants, `DEFAULT_LORA_TARGETS` |
+| `hybrid_cls_v2/semantic_salience.py` | Zero-regex `MinimalSemanticSalienceExtractor`, `compute_distribution_salience`, `merge_intrinsic_and_plugin_candidates` |
 | `hybrid_cls_v2/router.py` | Stage 1: `AmbientSurprisalRouter`, `SiteTableExtractor`, `DocumentSalienceExtractor`, `SiteRecord`, `RoutingProfile` |
-| `hybrid_cls_v2/neocortex.py` | Stage 2: `NeocortexFastWeights`, `AmortizedHypernetInit`, `enforce_fp32_routers`, `PackedNeocortex` |
+| `hybrid_cls_v2/neocortex.py` | Stage 2: `NeocortexFastWeights`, Trust-Region Gram-trace clamp, Synaptic Habituation, `enforce_fp32_routers`, `PackedNeocortex` |
 | `hybrid_cls_v2/hippocampus.py` | Stage 3: `HippocampusEpisodicStore`, `PackedHippocampus`, `SessionKVCache`, INT4/INT8 KV quantization |
 | `hybrid_cls_v2/spill_boundary.py` | Stage 4: `WholeSymbolSpillBoundary`, `SpillDecision`, `normalize_symbol` |
 | `hybrid_cls_v2/engine.py` | Unified `CLSV2Engine` (`prefill`, `update_diff`, `materialize_session`, `query`), `CLSV2Register`, `CLSV2Session`, HMAC isolation |

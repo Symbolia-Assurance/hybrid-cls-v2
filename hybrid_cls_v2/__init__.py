@@ -58,11 +58,21 @@ from .serving_router import (
     ServingRouteDecision,
     ServingRouterConfig,
 )
+from .semantic_salience import (
+    MinimalSemanticSalienceExtractor,
+    SemanticSalienceConfig,
+    TokenSalienceSignals,
+    compute_distribution_salience,
+    merge_intrinsic_and_plugin_candidates,
+)
 from .spill_boundary import (
     SpillDecision,
     WholeSymbolSpillBoundary,
     normalize_symbol,
 )
+
+IntrinsicSalienceConfig = SemanticSalienceConfig
+IntrinsicSalienceProfile = TokenSalienceSignals
 
 __version__ = "1.1.0"
 
@@ -74,6 +84,13 @@ __all__ = [
     "DocumentSalienceExtractor",
     "SiteTableExtractor",
     "StructuralSalienceExtractor",
+    "MinimalSemanticSalienceExtractor",
+    "SemanticSalienceConfig",
+    "TokenSalienceSignals",
+    "IntrinsicSalienceConfig",
+    "IntrinsicSalienceProfile",
+    "compute_distribution_salience",
+    "merge_intrinsic_and_plugin_candidates",
     "SiteRecord",
     "CandidateSpan",
     "RoutingProfile",

@@ -39,6 +39,7 @@ class CLSV2Config:
     kv_quant_bits: int = 4
 
     # Streaming & routing parameters
+    salience_mode: str = "hybrid"  # "intrinsic" (0 regex/AST) | "hybrid" | "plugins"
     chunk_size: int = 256
     chunk_overlap: int = 32
     beta_entropy: float = 0.5
@@ -94,6 +95,10 @@ class CLSV2Config:
         if self.neocortex_dtype not in ("int8", "fp8"):
             raise ValueError(
                 f"neocortex_dtype must be 'int8' or 'fp8', got {self.neocortex_dtype!r}"
+            )
+        if self.salience_mode not in ("intrinsic", "hybrid", "plugins"):
+            raise ValueError(
+                f"salience_mode must be 'intrinsic', 'hybrid', or 'plugins', got {self.salience_mode!r}"
             )
         if not isinstance(self.lora_targets, tuple):
             self.lora_targets = tuple(self.lora_targets)

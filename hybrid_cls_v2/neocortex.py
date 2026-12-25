@@ -453,6 +453,75 @@ class AmortizedHypernetInit:
 # ---------------------------------------------------------------------------
 
 
+def lora_effective_fro_norm(
+    a_mat: torch.Tensor,
+    b_mat: torch.Tensor,
+    scale: float = 1.0,
+) -> float:
+    """Exact Frobenius norm ||scale * (B @ A)||_F in O(r^2 (d_in + d_out)) without materializing B @ A."""
+    a_f = a_mat.detach().float()
+    b_f = b_mat.detach().float()
+    if a_f.numel() == 0 or b_f.numel() == 0:
+        return 0.0
+    ga = torch.matmul(a_f, a_f.transpose(0, 1))
+    gb = torch.matmul(b_f.transpose(0, 1), b_f)
+    fro_sq = float((ga * gb).sum().item())
+    if fro_sq <= 0.0 or not math.isfinite(fro_sq):
+        return 0.0
+    return abs(float(scale)) * math.sqrt(fro_sq)
+
+
+@torch.no_grad()
+def clamp_adapters_trust_region(
+    adapters: Dict[str, Tuple[torch.Tensor, torch.Tensor]],
+    scale: float,
+    max_norm: float,
+) -> Tuple[int, float]:
+    """Per-module Frobenius trust-region clamp: ||scale * (B @ A)||_F <= max_norm.
+
+    Balances scaling symmetrically across A and B (`sqrt(ratio)`) so neither factor
+    collapses into INT8 quantization noise during packing.
+    """
+    if max_norm <= 0.0 or not adapters:
+        return 0, 0.0
+    clamped = 0
+    peak = 0.0
+    for a_mat, b_mat in adapters.values():
+        fn = lora_effective_fro_norm(a_mat, b_mat, scale=scale)
+        if fn > max_norm:
+            factor = math.sqrt(max_norm / fn)
+            a_mat.mul_(factor)
+            b_mat.mul_(factor)
+            clamped += 1
+            fn = max_norm
+        if fn > peak:
+            peak = fn
+    return clamped, peak
+
+
+def _chunk_shingle_novelty(
+    tok_list: Sequence[int],
+    seen_shingles: set[int],
+    shingle_len: int = 8,
+    stride: int = 4,
+    max_seen: int = 4096,
+) -> float:
+    """O(C) synaptic-habituation novelty ratio using a bounded ephemeral shingle set."""
+    n = len(tok_list)
+    if n < shingle_len:
+        return 1.0
+    total = 0
+    novel = 0
+    for i in range(0, n - shingle_len + 1, max(1, stride)):
+        h = hash(tuple(tok_list[i : i + shingle_len]))
+        total += 1
+        if h not in seen_shingles:
+            novel += 1
+            if len(seen_shingles) < max_seen:
+                seen_shingles.add(h)
+    return float(novel) / float(max(1, total))
+
+
 class NeocortexFastWeights:
     """Fixed-budget (>= 90% of B) Neocortex fast-weight engine across 7 hybrid LoRA targets.
 
@@ -637,9 +706,38 @@ class NeocortexFastWeights:
         total_flops = 0.0
         steps_run = 0
         chunks_skipped_noise = 0
+        chunks_habituated = 0
+        trust_clamps = 0
 
-        # Step (b): Chunked Online-TTT LoRA (strictly O(L), skipping Regime-3 shed chunks!)
-        if self.config.ttt_steps > 0:
+        # Length-invariant effective LR, synaptic habituation, and per-module Frobenius trust region
+        # (read via getattr so CLSV2Config stays backwards-compatible without breaking callers).
+        base_lr = float(self.config.ttt_lr)
+        ref_chunks = float(getattr(self.config, "ttt_ref_chunks", 4.0))
+        trust_region_max_norm = float(getattr(self.config, "ttt_trust_region_max_norm", 0.15))
+        hab_skip_nll = float(getattr(self.config, "ttt_habituation_skip_nll", 0.35))
+        hab_tok_nll = float(getattr(self.config, "ttt_habituation_tok_nll", 0.55))
+        hab_min_novelty = float(getattr(self.config, "ttt_habituation_min_novelty", 0.08))
+        chunk_size = max(16, int(self.config.chunk_size))
+
+        # Pre-count active (non-noise) chunks in O(L / C) for strictly O(1) total plasticity budget
+        n_active_chunks = 0
+        pos_scan = 0
+        while pos_scan < L:
+            c_end_scan = min(L, pos_scan + chunk_size)
+            if (c_end_scan - pos_scan) <= 1:
+                break
+            if neo_gate is not None:
+                w_scan = neo_gate[pos_scan + 1 : c_end_scan]
+                if float(w_scan.mean().item()) >= 0.05 and float(w_scan.sum().item()) >= 1e-3:
+                    n_active_chunks += 1
+            else:
+                n_active_chunks += 1
+            pos_scan = c_end_scan
+
+        eff_lr = base_lr * min(1.0, ref_chunks / max(1.0, float(n_active_chunks)))
+
+        # Step (b): Chunked Online-TTT LoRA (strictly O(L), noise-gated, habituated, trust-region clamped)
+        if self.config.ttt_steps > 0 and n_active_chunks > 0:
             prev_req_grad = [p.requires_grad for p in model.parameters()]
             for p in model.parameters():
                 p.requires_grad_(False)
@@ -653,11 +751,12 @@ class NeocortexFastWeights:
 
             opt = torch.optim.AdamW(
                 lora_params,
-                lr=float(self.config.ttt_lr),
+                lr=eff_lr,
                 weight_decay=float(self.config.ttt_weight_decay),
             )
-            chunk_size = max(16, int(self.config.chunk_size))
             n_lora_p = plan.total_lora_params
+            seen_shingles: set[int] = set()
+            active_chunk_idx = 0
 
             input_grad_handle = None
             if device.type == "cuda" and hasattr(model, "get_input_embeddings"):
@@ -688,6 +787,18 @@ class NeocortexFastWeights:
                                 pos = c_end
                                 continue
 
+                        # Biological synaptic habituation: damp/skip repeated boilerplate chunks!
+                        novelty_ratio = _chunk_shingle_novelty(
+                            chunk[0].detach().cpu().tolist(), seen_shingles
+                        )
+                        if active_chunk_idx > 0 and novelty_ratio < hab_min_novelty:
+                            chunks_habituated += 1
+                            active_chunk_idx += 1
+                            pos = c_end
+                            continue
+                        novelty_scale = max(0.15 if active_chunk_idx == 0 else hab_min_novelty, novelty_ratio)
+                        active_chunk_idx += 1
+
                         for _ in range(int(self.config.ttt_steps)):
                             opt.zero_grad(set_to_none=True)
                             with self.apply_adapters(model, adapters, scale=scale):
@@ -707,13 +818,37 @@ class NeocortexFastWeights:
                                 reduction="none",
                             )
                             if w_chunk is not None:
-                                loss = (ce_per_tok * w_chunk).sum() / w_chunk.sum().clamp(min=1.0)
+                                chunk_nll = float(
+                                    ((ce_per_tok.detach() * w_chunk).sum() / w_chunk.sum().clamp(min=1.0)).item()
+                                )
                             else:
-                                loss = ce_per_tok.mean()
+                                chunk_nll = float(ce_per_tok.detach().mean().item())
+
+                            # Skip backward+step on already-memorized low-surprisal boilerplate chunks
+                            if chunk_nll < hab_skip_nll:
+                                chunks_habituated += 1
+                                del logits, ce_per_tok
+                                break
+
+                            # Token-level surprisal habituation gate (damps predictable boilerplate tokens)
+                            hab_tok = torch.sigmoid((ce_per_tok.detach() - hab_tok_nll) / 0.25)
+                            eff_w = (w_chunk * hab_tok) if w_chunk is not None else hab_tok
+                            loss = (ce_per_tok * eff_w).sum() / eff_w.sum().clamp(min=1.0)
+
+                            # Modulate AdamW LR so low-loss / repetitive chunks cannot bypass scaling via sign(g)
+                            loss_gate = max(0.05, min(1.0, (chunk_nll - hab_skip_nll) / 1.15))
+                            step_lr = eff_lr * loss_gate * novelty_scale
+                            for pg in opt.param_groups:
+                                pg["lr"] = step_lr
+
                             loss.backward()
                             torch.nn.utils.clip_grad_norm_(lora_params, float(self.config.ttt_grad_clip))
                             opt.step()
-                            del logits, ce_per_tok, loss
+                            c_cnt, _ = clamp_adapters_trust_region(
+                                adapters, scale=scale, max_norm=trust_region_max_norm
+                            )
+                            trust_clamps += c_cnt
+                            del logits, ce_per_tok, hab_tok, eff_w, loss
 
                             total_flops += estimate_ttt_step_flops(model, c_len, n_lora_p)
                             steps_run += 1
@@ -725,10 +860,21 @@ class NeocortexFastWeights:
                 for p, rg in zip(model.parameters(), prev_req_grad):
                     p.requires_grad_(rg)
 
+        # Final pre-pack trust-region clamp (covers update_diff() & INT8 round-trip headroom)
+        prepack_cap = trust_region_max_norm * 0.97 if trust_region_max_norm > 0.0 else 0.0
+        final_clamps, peak_fro = clamp_adapters_trust_region(
+            adapters, scale=scale, max_norm=prepack_cap
+        )
+        trust_clamps += final_clamps
+
         packed = self._pack_adapters(adapters, plan, scale=scale, is_zero=False)
         stats = {
             "ttt_steps_run": float(steps_run),
             "ttt_chunks_skipped_noise": float(chunks_skipped_noise),
+            "ttt_chunks_habituated": float(chunks_habituated),
+            "ttt_eff_lr": float(eff_lr),
+            "ttt_trust_region_clamps": float(trust_clamps),
+            "ttt_max_delta_fro_norm": float(peak_fro),
             "neocortex_flops": float(total_flops),
             "lora_rank": float(plan.rank),
             "lora_target_count": float(len(plan.targets)),

@@ -983,11 +983,14 @@ def _compute_empirical_bpb(
 
 
 class AmbientSurprisalRouter:
-    """Stage-1 O(L) 3-Regime Ambient Surprisal + Window-Integral + SiteTable Router."""
+    """Stage-1 O(L) 3-Regime Ambient Surprisal + Intrinsic Semantic Salience + Optional SiteTable Router."""
 
     def __init__(self, config: CLSV2Config) -> None:
+        from .semantic_salience import MinimalSemanticSalienceExtractor
+
         self.config = config
         self.site_extractor = SiteTableExtractor()
+        self.semantic_extractor = MinimalSemanticSalienceExtractor()
 
     @torch.no_grad()
     def route(
@@ -1009,9 +1012,27 @@ class AmbientSurprisalRouter:
         device = token_ids.device
         cfg = self.config
         vocab_size = infer_vocab_size(model)
+        salience_mode = getattr(cfg, "salience_mode", "hybrid")
+        use_intrinsic = salience_mode in ("intrinsic", "hybrid")
+        use_plugins = salience_mode in ("plugins", "hybrid")
+
+        if use_intrinsic:
+            from .semantic_salience import (
+                compute_distribution_salience,
+                estimate_salience_extra_flops,
+                merge_intrinsic_and_plugin_candidates,
+            )
 
         surprisal = torch.zeros(L, dtype=torch.float32, device=device)
         entropy = torch.zeros(L, dtype=torch.float32, device=device)
+        if use_intrinsic:
+            intr_m2 = torch.zeros(L, dtype=torch.float32)
+            intr_mk = torch.zeros(L, dtype=torch.float32)
+            intr_fbi = torch.zeros(L, dtype=torch.float32)
+            intr_fol = torch.zeros(L, dtype=torch.float32)
+            intr_fork = torch.zeros(L, dtype=torch.float32)
+            intr_viol = torch.zeros(L, dtype=torch.float32)
+        extra_salience_flops = 0.0
 
         chunk_size = max(16, int(cfg.chunk_size))
         overlap = min(int(cfg.chunk_overlap), chunk_size // 2)
@@ -1052,16 +1073,39 @@ class AmbientSurprisalRouter:
             if c_len > 1:
                 log_probs = F.log_softmax(logits[0, :-1, :].float(), dim=-1)
                 probs = log_probs.exp()
-                ent_chunk = -(probs * log_probs).sum(dim=-1) / LN2
                 targets = chunk[0, 1:].clamp(0, logits.shape[-1] - 1)
-                surp_chunk = -log_probs.gather(1, targets.unsqueeze(1)).squeeze(1) / LN2
-
                 write_start = max(pos, c_start + 1)
                 local_start = write_start - (c_start + 1)
                 local_end = c_end - (c_start + 1)
-                surprisal[write_start:c_end] = surp_chunk[local_start:local_end]
-                entropy[write_start:c_end] = ent_chunk[local_start:local_end]
-                del log_probs, probs, ent_chunk, surp_chunk
+
+                if use_intrinsic:
+                    st = compute_distribution_salience(
+                        probs=probs,
+                        target_ids=targets,
+                        config=self.semantic_extractor.config,
+                        log_probs=log_probs,
+                    )
+                    ef = estimate_salience_extra_flops(
+                        c_len - 1, int(logits.shape[-1]), topk=self.semantic_extractor.config.topk
+                    )
+                    extra_salience_flops += ef
+                    total_flops += ef
+                    surprisal[write_start:c_end] = st["surprisal_bits"][local_start:local_end]
+                    entropy[write_start:c_end] = st["entropy_bits"][local_start:local_end]
+                    intr_m2[write_start:c_end] = st["top2_mass"][local_start:local_end].cpu()
+                    intr_mk[write_start:c_end] = st["topk_mass"][local_start:local_end].cpu()
+                    intr_fbi[write_start:c_end] = st["bimodal_fork"][local_start:local_end].cpu()
+                    intr_fol[write_start:c_end] = st["oligomodal_fork"][local_start:local_end].cpu()
+                    intr_fork[write_start:c_end] = st["raw_fork_score"][local_start:local_end].cpu()
+                    intr_viol[write_start:c_end] = st["raw_violation_ratio"][local_start:local_end].cpu()
+                    del st
+                else:
+                    ent_chunk = (-(probs * log_probs).sum(dim=-1)).clamp(min=0.0) / LN2
+                    surp_chunk = -log_probs.gather(1, targets.unsqueeze(1)).squeeze(1) / LN2
+                    surprisal[write_start:c_end] = surp_chunk[local_start:local_end]
+                    entropy[write_start:c_end] = ent_chunk[local_start:local_end]
+                    del ent_chunk, surp_chunk
+                del log_probs, probs
             del logits
 
             if collect_hidden_summary and last_h is not None:
@@ -1082,6 +1126,9 @@ class AmbientSurprisalRouter:
         if L > 1:
             surprisal[0] = surprisal[1]
             entropy[0] = entropy[1]
+            if use_intrinsic:
+                for arr in (intr_m2, intr_mk, intr_fbi, intr_fol, intr_fork, intr_viol):
+                    arr[0] = arr[1]
 
         surp_cpu = surprisal.detach().cpu()
         ent_cpu = entropy.detach().cpu()
@@ -1125,9 +1172,9 @@ class AmbientSurprisalRouter:
         model_is_calibrated = (max_ent > 0.0) and (mean_surp < 0.72 * max_ent)
         eff_bpb = model_bpb if model_is_calibrated else (emp_bpb + emp_local_spike)
 
-        # Structural sustained noise mask (minified JS + lockfile SHA-256/512 floods)
+        # Structural sustained noise mask (minified JS + lockfile SHA-256/512 floods; skipped in pure intrinsic mode)
         struct_noise_tok = torch.zeros(L, dtype=torch.bool)
-        if inferred_text:
+        if inferred_text and use_plugins:
             char_noise = _detect_structural_noise_char_mask(inferred_text)
             c_len_txt = len(inferred_text)
             if c_len_txt > 0 and L > 0:
@@ -1216,9 +1263,9 @@ class AmbientSurprisalRouter:
         elif L > 0:
             window_excess[:] = float(spike_bits.sum().item())
 
-        # Extract structural salience records (merge caller-supplied table + built-in extractor)
+        # Extract structural salience records (optional plugins skipped completely in pure intrinsic mode)
         sites: List[SiteRecord] = coerce_site_records(site_table)
-        if inferred_text:
+        if inferred_text and use_plugins:
             extracted = self.site_extractor.extract(inferred_text)
             if sites:
                 existing_syms = {(s.symbol, s.char_start) for s in sites}
@@ -1228,17 +1275,71 @@ class AmbientSurprisalRouter:
             else:
                 sites = extracted
 
-        # Build unified CandidateSpans from BOTH SiteTable anchors AND window-integral peaks!
-        candidates = self._build_candidates(
-            L=L,
-            inferred_text=inferred_text,
-            sites=sites,
-            window_excess=window_excess,
-            spike_bits=spike_bits,
-            is_noise=is_noise,
-            w_span=w_span,
-            offset_index=offset_index,
-        )
+        # Build CandidateSpans according to `salience_mode` ("intrinsic" | "hybrid" | "plugins")
+        intrinsic_cands: List[CandidateSpan] = []
+        if use_intrinsic:
+            intr_signals = self.semantic_extractor.build_signals_from_per_token(
+                surprisal_bits=surp_cpu,
+                entropy_bits=ent_cpu,
+                top2_mass=intr_m2,
+                topk_mass=intr_mk,
+                bimodal_fork=intr_fbi,
+                oligomodal_fork=intr_fol,
+                raw_fork_score=intr_fork,
+                raw_violation_ratio=intr_viol,
+                vocab_size=vocab_size,
+                tau_noise_bpb=float(cfg.tau_noise_bpb),
+                flank_inner=int(cfg.flank_inner),
+                flank_outer=int(cfg.flank_outer),
+                bytes_per_tok=bytes_per_tok,
+                is_noise=is_noise,
+                ambient_bpb=ambient,
+                extra_salience_flops=extra_salience_flops,
+            )
+            if intr_signals.is_calibrated:
+                intrinsic_cands = self.semantic_extractor.extract_candidates(
+                    intr_signals, token_ids=tok_list
+                )
+
+        if salience_mode == "intrinsic":
+            if sites:
+                # Preserve any explicitly caller-injected site_table anchors alongside pure intrinsic spans
+                caller_cands = self._build_candidates(
+                    L=L,
+                    inferred_text=inferred_text,
+                    sites=sites,
+                    window_excess=torch.zeros_like(window_excess),
+                    spike_bits=spike_bits,
+                    is_noise=is_noise,
+                    w_span=w_span,
+                    offset_index=offset_index,
+                )
+                candidates = merge_intrinsic_and_plugin_candidates(intrinsic_cands, caller_cands)
+            else:
+                candidates = intrinsic_cands
+        elif salience_mode == "plugins" or not intrinsic_cands:
+            candidates = self._build_candidates(
+                L=L,
+                inferred_text=inferred_text,
+                sites=sites,
+                window_excess=window_excess,
+                spike_bits=spike_bits,
+                is_noise=is_noise,
+                w_span=w_span,
+                offset_index=offset_index,
+            )
+        else:
+            plugin_cands = self._build_candidates(
+                L=L,
+                inferred_text=inferred_text,
+                sites=sites,
+                window_excess=window_excess,
+                spike_bits=spike_bits,
+                is_noise=is_noise,
+                w_span=w_span,
+                offset_index=offset_index,
+            )
+            candidates = merge_intrinsic_and_plugin_candidates(intrinsic_cands, plugin_cands)
 
         noise_shed_ratio = float(is_noise.float().mean().item()) if L > 0 else 0.0
         r2_mask = (~is_noise) & (window_excess >= max(10.0, 0.75 * w_span))
