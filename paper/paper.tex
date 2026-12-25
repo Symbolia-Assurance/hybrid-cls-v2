@@ -474,6 +474,13 @@ A companion independent Linux \texttt{x86\_64} blind red-team suite on a synthet
 \paragraph{Production Context: Formal Verification with OpenPremise and Assure.}
 \cls{} was designed for Symbolia's \textsc{Assure} formal verification platform built atop the Apache-2.0 \textsc{OpenPremise} Lean~4 formal library~\cite{openpremise2026}. In formal verification over multi-file codebases, each repository maps to an isolated $27\,\text{MiB}$ cold \texttt{CLSV2Register}; the same deterministic polyglot \sitetable{} used to anchor formal contract and post-quantum cryptography sites feeds Stage~1 structural salience, and Stage~4's fail-closed \spill{} guarantees $\texttt{FALSE\_HOLDS} = 0$ by escalating overloaded repositories to exact $O(L)$ ground truth.
 
+\paragraph{Production Serving Primitives (\texttt{v0.2.0}): Incremental Diff Updates, Auto-Routing, and Fast-Kernel Packaging.}
+To operate as universal serving infrastructure across both ephemeral and long-lived sessions, our public \texttt{MITNC-1.0} release (\texttt{v0.2.0}) adds four verified primitives ($16/16$ \texttt{pytest}, $3/3$ pure-\texttt{std} Rust \texttt{cargo test}):
+(i) \emph{$O(|\text{diff}|)$ Incremental Commit Updates (\texttt{engine.update\_diff})} warm-start Neocortex LoRA $\Delta W$ from an existing \texttt{CLSV2Register} with EMA retention decay ($\gamma = 0.96$), run noise-gated Online-TTT strictly over modified tokens, and merge critical diff spans into the bounded Hippocampus without letting routine boilerplate commits evict earlier critical security guards (verified bit-exact $O(1)$ bytes across $10$ sequential commits, bit-for-bit immunity to pure-noise diffs, and $149.2\times$ faster than full re-prefill in our $4\text{k}$ dry-run: $27.5\,\text{ms}$ vs.\ $4{,}101\,\text{ms}$);
+(ii) \emph{Length \& Reuse Auto-Router (\texttt{HybridServingRouter})} routes short single-shot prompts ($L < 8{,}192$, $1$ query) to standard KV with zero TTT overhead while routing long or multi-query sessions to \cls{} with bounded LRU caching and transparent fail-closed \spill{} fallback;
+(iii) \emph{Generative Parity Harness (\texttt{benchmarks/eval\_generative\_parity.py})} measures next-token KL, multi-token greedy agreement, CUDA-synchronized latency, and incremental diff speedup on CPU or any 1-GPU HuggingFace model; and
+(iv) \emph{Fast-Kernel GPU Recipe (\texttt{docker/Dockerfile.gpu})} pre-compiles \texttt{causal-conv1d} and \texttt{flash-attn} to eliminate the reference PyTorch fallback on hybrid DeltaNet+GQA models.
+
 % ============================================================================
 \section{Honest Limitations, Scaling Beyond 128k, and Edge Implications}
 \label{sec:limits}

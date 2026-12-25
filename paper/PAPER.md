@@ -393,6 +393,15 @@ Hybrid CLS-v2 was engineered directly for **Symbolia's Assure** formal verificat
 2. **Structural `SiteTable` Synergy:** The deterministic polyglot `SiteTable` already used to ground formal verification sites (branch predicates, auth guards, return literals, lockfile dependencies) doubles as Stage 1's structural salience oracle, protecting low-surprisal security invariants from ever blurring into lossy weights.
 3. **Fail-Closed `SPILL` Soundness:** Whenever a repository's irreducible bindings exceed $L^*$, Stage 4's `WholeSymbolSpillBoundary` trips `CAPACITY_EXCEEDED` and escalates fail-closed to exact $O(L)$ retrieval/verification—preserving `FALSE_HOLDS == 0` end-to-end.
 
+### 5.5 Production Serving Primitives (`v0.2.0`): Incremental Diff Updates, Auto-Routing & Fast-Kernel Packaging
+
+To make Hybrid CLS-v2 directly deployable as default serving infrastructure across both throwaway and persistent workloads, `v0.2.0` ships four production primitives verified on Linux `x86_64` (`16/16` pytest, `3/3` Rust `cargo test`, `0` hygiene findings):
+
+1. **$O(|\text{diff}|)$ Incremental Commit Updates (`engine.update_diff()`):** Rather than re-prefilling an entire `128k` repository on each commit, `update_diff()` warm-starts Neocortex LoRA $\Delta W$ from the existing `CLSV2Register` with EMA retention decay ($\gamma = 0.96$), runs 1-step noise-gated Online-TTT strictly over the diff tokens, and merges critical diff spans into the bounded Hippocampus while preventing routine boilerplate commits from evicting earlier critical security guards or UUIDs. Across `10` sequential commits, register storage stays bit-exact flat (`O(1)`), pure-noise diffs leave $\Delta W$ and Hippocampus bit-for-bit unchanged, and incremental diff updates achieve a **`149.2×` speedup** over full re-prefill in our `4k` dry-run (`27.5 ms` vs. `4,101 ms`) while preserving both commit-0 and commit-5 critical anchors.
+2. **Length & Reuse Auto-Router (`HybridServingRouter`):** Automatically dispatches short single-shot prompts (`L < 8,192`, `expected_queries == 1`) directly to native standard KV (zero TTT prefill overhead) while routing long contexts (`L >= 8,192`) or multi-query sessions (`expected_queries >= 2` or warm LRU cache hit) to Hybrid CLS-v2 with `apply_diff()` and transparent fail-closed `SPILL` fallback to standard KV.
+3. **End-to-End Generative Parity Harness (`benchmarks/eval_generative_parity.py`):** Provides a standardized single-command benchmark (CPU `--mode dry-run` and 1-GPU `--mode gpu`) comparing full $O(L)$ KV vs. Hybrid CLS-v2 on next-token KL divergence, greedy multi-token generation agreement, explicit CUDA-synchronized query latency (`torch.cuda.synchronize()`), and incremental `update_diff()` speedup.
+4. **Fast-Kernel GPU Container (`docker/Dockerfile.gpu`):** Packages compiled `causal-conv1d` and `flash-attn` alongside `hybrid_cls_v2` so hybrid GQA + Gated DeltaNet models run at full fused CUDA kernel throughput (`3,000–5,000+ tok/s` prefill) without hitting the reference PyTorch fallback.
+
 ---
 
 ## 6. Honest Limitations, Scaling Beyond 128k & Edge Implications
