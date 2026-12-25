@@ -21,13 +21,16 @@ Hybrid CLS-v2 exploits this exact partition: it compresses the structured manifo
 ```text
 Input Stream x_{1:L} (chunked O(L))
    │
-   ├─► Stage 1: AmbientSurprisalRouter + SiteTableExtractor (router.py)
+   ├─► Stage 1: AmbientSurprisalRouter + Structural Salience (router.py)
    │     • 3-Regime Ambient Noise Gate (tau_noise_bpb = 5.5, bpb = min(zlib_bpb, H0))
    │       sheds 100% of sustained random noise, minified JS bundles, and lockfile hashes
    │       while maintaining 0.0% false shedding on clean code and prose.
-   │     • 24-byte sliding window-integral excess surprisal + polyglot AST/lexical
-   │       SiteTable (Python, Rust, TypeScript, JavaScript, Go) pinning UUIDs/secrets,
-   │       auth guards, branch predicates (>, >=, ==, !=), and return literals.
+   │     • 24-byte sliding window-integral excess surprisal + pluggable structural
+   │       salience extractors:
+   │       - SiteTableExtractor (Python, Rust, TypeScript, JavaScript, Go, lockfiles):
+   │         UUIDs/secrets, guards, branch predicates (>, >=, ==, !=), return literals.
+   │       - DocumentSalienceExtractor (legal, financial, clinical, technical prose):
+   │         exact IDs, dates, monetary/numeric thresholds, negation/constraint clauses.
    │     • Exact O(L) BPE piece-aligned char->token offset mapping (zero offset drift).
    │
    ├─► Stage 2: NeocortexFastWeights (neocortex.py) — >= 90% of budget B
@@ -93,10 +96,11 @@ Every serialized `CLSV2Register` binds its `neocortex` and `hippocampus` blobs t
 | File | Responsibility |
 |---|---|
 | `hybrid_cls_v2/config.py` | `CLSV2Config`, budget invariants, `DEFAULT_LORA_TARGETS` |
-| `hybrid_cls_v2/router.py` | Stage 1: `AmbientSurprisalRouter`, `SiteTableExtractor`, `SiteRecord`, `RoutingProfile` |
+| `hybrid_cls_v2/router.py` | Stage 1: `AmbientSurprisalRouter`, `SiteTableExtractor`, `DocumentSalienceExtractor`, `SiteRecord`, `RoutingProfile` |
 | `hybrid_cls_v2/neocortex.py` | Stage 2: `NeocortexFastWeights`, `AmortizedHypernetInit`, `enforce_fp32_routers`, `PackedNeocortex` |
 | `hybrid_cls_v2/hippocampus.py` | Stage 3: `HippocampusEpisodicStore`, `PackedHippocampus`, `SessionKVCache`, INT4/INT8 KV quantization |
 | `hybrid_cls_v2/spill_boundary.py` | Stage 4: `WholeSymbolSpillBoundary`, `SpillDecision`, `normalize_symbol` |
-| `hybrid_cls_v2/engine.py` | Unified `CLSV2Engine`, `CLSV2Register`, `CLSV2Session`, HMAC serialization, `measure_physical_tensor_bytes` |
+| `hybrid_cls_v2/engine.py` | Unified `CLSV2Engine` (`prefill`, `update_diff`, `materialize_session`, `query`), `CLSV2Register`, `CLSV2Session`, HMAC isolation |
+| `hybrid_cls_v2/serving_router.py` | `HybridServingRouter` length/reuse auto-routing, bounded LRU sessions, and fail-closed `SPILL` fallback |
 | `hybrid_cls_v2/model_compat.py` | `Qwen4HybridMiniModel` (CPU test/benchmark model) and HuggingFace/custom KV compatibility layer |
 | `hybrid_cls_v2/rust_fast/` | Pure-std `#![forbid(unsafe_code)]` Rust reference kernels (`cargo test`) |

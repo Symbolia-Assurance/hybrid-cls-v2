@@ -436,7 +436,7 @@ class HippocampusEpisodicStore:
             # Track evicted secrets, auth guards, constants/bindings, explicitly critical sites, or secret-grade high-excess spans
             high_excess_thresh = max(min_exc, 48.0)
             is_irreducible = (
-                ev.kind in ("secret_assignment", "auth_guard", "constant")
+                ev.kind in ("secret_assignment", "auth_guard", "constant", "document_id", "constraint_clause")
                 or ev.is_critical
                 or ev.excess_bits >= high_excess_thresh
             )
@@ -530,7 +530,16 @@ class HippocampusEpisodicStore:
         critical_diff_cands = [
             c
             for c in diff_profile.candidate_spans
-            if c.is_critical or c.kind in ("secret_assignment", "auth_guard", "return_literal", "branch_predicate")
+            if c.is_critical
+            or c.kind
+            in (
+                "secret_assignment",
+                "auth_guard",
+                "return_literal",
+                "branch_predicate",
+                "document_id",
+                "constraint_clause",
+            )
         ]
         diff_packed, diff_stats = self.select_and_pack(
             token_ids=diff_token_ids,

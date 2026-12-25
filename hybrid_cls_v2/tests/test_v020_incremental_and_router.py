@@ -218,3 +218,64 @@ def test_hybrid_serving_router_routing_lru_diff_and_spill_fail_closed():
     )
     assert out_spill.escalated_from_spill is True
     assert out_spill.backend_used == "standard_kv"
+
+
+def test_document_salience_extractor_general_prose_contract_o1_recall():
+    """Verify domain-general O(1) memory on a 32 KB multi-section English legal/financial document."""
+    from hybrid_cls_v2 import DocumentSalienceExtractor
+
+    model = _make_model(seed=404)
+    cfg = CLSV2Config(
+        budget_bytes=64 * 1024,
+        ttt_steps=1,
+        chunk_size=512,
+        max_hippocampus_tokens=1024,
+    )
+    engine = CLSV2Engine(cfg)
+
+    filler_para = (
+        "The parties agree to cooperate in good faith regarding routine operational scheduling, "
+        "quarterly status reviews, administrative correspondence, and archival record maintenance "
+        "across all regional offices during the term of this agreement.\n"
+    )
+    sections = [
+        "# Master Services Agreement\n",
+        "Contract Reference: CTR-8841-992B\n",
+        "Effective Date: 2026-03-15\n\n",
+    ]
+    for i in range(65):
+        sections.append(f"## Section {i + 1}: General Operational Terms\n")
+        sections.append(filler_para * 2)
+        if i == 32:
+            sections.append(
+                "Clause 33.4: Provider shall not be liable for aggregate claims exceeding $250,000 "
+                "unless expressly waived in writing by both officers.\n"
+            )
+    doc_text = "".join(sections)
+    assert len(doc_text) >= 32_768
+
+    # 1. DocumentSalienceExtractor finds IDs, metadata dates, and negation/threshold clauses in O(L)
+    doc_sites = DocumentSalienceExtractor().extract(doc_text)
+    kinds = {s.kind for s in doc_sites}
+    assert {"document_id", "constraint_clause", "metadata_kv", "section_heading"} <= kinds
+
+    # 2. Auto-mode prefill preserves buried ID, date, and liability cap inside flat O(1) register
+    reg = engine.prefill(model, _encode(doc_text), source_text=doc_text, repo_id="legal/msa-2026")
+    base_bytes = reg.exact_bytes()
+    assert base_bytes == measure_physical_tensor_bytes(reg)
+    assert reg.meta["noise_shed_ratio"] == 0.0
+    assert reg.contains_text_span("CTR-8841-992B")
+    assert reg.contains_text_span("2026-03-15")
+    assert reg.contains_text_span("shall not be liable")
+    assert reg.contains_text_span("$250,000")
+
+    # 3. Incremental amendment via update_diff keeps bytes strictly flat and retains all critical terms
+    amendment = (
+        "## Amendment 1\n"
+        "Notice Deadline: Termination must not take effect with fewer than 60 calendar days written notice.\n"
+    )
+    reg2 = engine.update_diff(model, reg, _encode(amendment), diff_text=amendment)
+    assert reg2.exact_bytes() == base_bytes
+    assert reg2.contains_text_span("CTR-8841-992B")
+    assert reg2.contains_text_span("$250,000")
+    assert reg2.contains_text_span("60 calendar days")

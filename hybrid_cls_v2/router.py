@@ -36,10 +36,11 @@ LN2 = math.log(2.0)
 
 @dataclass(frozen=True)
 class SiteRecord:
-    """Deterministic structural salience anchor extracted from source code or Assure SiteTable."""
+    """Deterministic structural salience anchor extracted from code, documents, or external extractors."""
 
     symbol: str
-    kind: str  # secret_assignment | auth_guard | branch_predicate | return_literal | signature | constant | lockfile_entry
+    kind: str  # Code: secret_assignment | auth_guard | branch_predicate | return_literal | signature | constant | lockfile_entry
+               # Document: document_id | constraint_clause | numeric_fact | section_heading | metadata_kv
     char_start: int
     char_end: int
     line_no: int = 1
@@ -130,6 +131,177 @@ _HASH_LINE_RE = re.compile(
     r"(?:sha256|sha512|sha384|integrity|checksum|resolved)\s*[:=]|--hash=sha(?:256|512):[0-9a-fA-F]{32,}|[0-9a-fA-F]{48,}|[A-Za-z0-9+/]{64,}={0,2}"
 )
 
+# ---------------------------------------------------------------------------
+# General-Purpose Natural Language & Document Salience Patterns (O(L))
+# ---------------------------------------------------------------------------
+
+_DOC_ID_RE = re.compile(
+    r"\b([A-Z]{2,8}-[A-Z0-9]{2,8}(?:-[A-Z0-9]{2,8}){1,3}|"
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b"
+)
+_DOC_CONSTRAINT_RE = re.compile(
+    r"\b(?:shall\s+not|must\s+not|may\s+not|not\s+liable|not\s+exceed|"
+    r"prohibited|forbidden|strictly\s+required|except\s+(?:where|when|as|for)|"
+    r"unless\s+expressly|subject\s+to|at\s+least|no\s+more\s+than|"
+    r"capped\s+at|maximum\s+of|minimum\s+of|does\s+not\s+apply|void\s+if)\b",
+    re.IGNORECASE,
+)
+_DOC_NUMERIC_FACT_RE = re.compile(
+    r"(?:(?:USD|EUR|GBP|AUD|CAD|\$|€|£)\s?[0-9][0-9,]*(?:\.[0-9]+)?(?:\s?(?:million|billion|thousand|[MBK]))?\b|"
+    r"\b\d{4}-\d{2}-\d{2}\b|"
+    r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},\s+\d{4}\b|"
+    r"\b\d+(?:\.\d+)?%\b|"
+    r"\b\d+\s+(?:calendar\s+|business\s+)?(?:days|months|years|hours)\b)",
+    re.IGNORECASE,
+)
+_DOC_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,4}\s+(.+)|(?:Section|Article|Clause|Chapter|Schedule|Exhibit|Appendix)\s+([0-9IVX]+(?:\.[0-9A-Za-z]+)*)\b.*)"
+)
+_DOC_KV_RE = re.compile(
+    r"^\s*([A-Z][A-Za-z0-9 /_-]{2,36}):\s+([^\n]{2,120})$"
+)
+_CODE_SIGNAL_RE = re.compile(
+    r"^\s*(?:def |class |import |from |fn |pub |struct |impl |func |function |export |const |let |var |#include\b|package )",
+    re.MULTILINE,
+)
+
+
+class DocumentSalienceExtractor:
+    """Domain-general O(L) structural salience extractor for natural-language documents.
+
+    Extracts exact high-stakes spans from legal contracts, financial filings, clinical notes,
+    research papers, specifications, and long agent logs:
+      - Exact identifiers (UUIDs, contract/case/account/ticket codes) -> `document_id`
+      - Negation/obligation/exception clauses (`shall not`, `unless`, `not exceed`) -> `constraint_clause`
+      - Exact dates, monetary amounts, percentages, and deadlines -> `numeric_fact`
+      - Document section headings & `Key: Value` metadata records -> `section_heading`, `metadata_kv`
+    """
+
+    def __init__(self, max_records: int = 4096) -> None:
+        self.max_records = int(max_records)
+
+    def extract(self, text: str) -> List[SiteRecord]:
+        if not text:
+            return []
+
+        records: List[SiteRecord] = []
+        section_ctx = "doc"
+        offset = 0
+
+        for line_no, raw_line in enumerate(text.splitlines(keepends=True), start=1):
+            line_len = len(raw_line)
+            c_start = offset
+            c_end = offset + line_len
+            offset = c_end
+
+            if line_len >= 300:
+                ws = raw_line.count(" ") + raw_line.count("\t")
+                if ws / line_len < 0.04:
+                    continue
+
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+
+            if _HASH_LINE_RE.search(stripped):
+                continue
+
+            # 1. Exact structured IDs / UUIDs / contract or case codes
+            m_id = _DOC_ID_RE.search(stripped)
+            if m_id:
+                ident = m_id.group(1)
+                records.append(
+                    SiteRecord(
+                        symbol=ident,
+                        kind="document_id",
+                        char_start=c_start,
+                        char_end=c_end,
+                        line_no=line_no,
+                        priority=105.0,
+                        is_critical=True,
+                        snippet=stripped[:120],
+                    )
+                )
+                continue
+
+            # 2. Natural-language constraint / negation / threshold clauses (check before headings so
+            # inline numbered clauses like `Clause 33.4: Provider shall not...` are always pinned critical!)
+            has_constraint = bool(_DOC_CONSTRAINT_RE.search(stripped))
+            has_numeric = bool(_DOC_NUMERIC_FACT_RE.search(stripped))
+            if has_constraint:
+                records.append(
+                    SiteRecord(
+                        symbol=f"{section_ctx}::clause_L{line_no}",
+                        kind="constraint_clause",
+                        char_start=c_start,
+                        char_end=c_end,
+                        line_no=line_no,
+                        priority=94.0 if has_numeric else 88.0,
+                        is_critical=True,
+                        snippet=stripped[:120],
+                    )
+                )
+                continue
+
+            # 3. Section / article / Markdown headings
+            m_head = _DOC_HEADING_RE.match(raw_line)
+            if m_head:
+                label = (m_head.group(1) or m_head.group(2) or stripped).strip()[:40]
+                section_ctx = re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("_") or "doc"
+                records.append(
+                    SiteRecord(
+                        symbol=f"sec:{section_ctx}",
+                        kind="section_heading",
+                        char_start=c_start,
+                        char_end=c_end,
+                        line_no=line_no,
+                        priority=54.0,
+                        is_critical=False,
+                        snippet=stripped[:120],
+                    )
+                )
+                continue
+
+            # 4. Structured `Key: Value` metadata records (e.g., Effective Date: 2026-03-15)
+            m_kv = _DOC_KV_RE.match(raw_line)
+            if m_kv and not stripped.startswith(("http:", "https:")):
+                key_slug = re.sub(r"[^A-Za-z0-9_]+", "_", m_kv.group(1).strip()).strip("_")
+                is_crit = has_numeric or bool(_SECRET_NAME_HINT_RE.search(key_slug))
+                records.append(
+                    SiteRecord(
+                        symbol=f"kv:{key_slug}",
+                        kind="metadata_kv",
+                        char_start=c_start,
+                        char_end=c_end,
+                        line_no=line_no,
+                        priority=86.0 if is_crit else 62.0,
+                        is_critical=is_crit,
+                        snippet=stripped[:120],
+                    )
+                )
+                continue
+
+            # 5. Exact dates, monetary values, percentages, and quantitative thresholds
+            if has_numeric:
+                records.append(
+                    SiteRecord(
+                        symbol=f"{section_ctx}::fact_L{line_no}",
+                        kind="numeric_fact",
+                        char_start=c_start,
+                        char_end=c_end,
+                        line_no=line_no,
+                        priority=76.0,
+                        is_critical=False,
+                        snippet=stripped[:120],
+                    )
+                )
+
+        records.sort(key=lambda r: (-r.priority, r.char_start))
+        if len(records) > self.max_records:
+            records = records[: self.max_records]
+        records.sort(key=lambda r: r.char_start)
+        return records
+
 
 def _looks_like_high_entropy_literal(val: str) -> bool:
     """Check whether a literal value is a UUID, hex secret, or prefixed high-entropy token."""
@@ -165,26 +337,39 @@ def _looks_like_high_entropy_literal(val: str) -> bool:
 
 
 class SiteTableExtractor:
-    """Deterministic multi-language AST/lexical structural salience extractor.
+    """Universal O(L) structural salience extractor for source code and natural-language documents.
 
-    Extracts exact branch predicates (`>`, `>=`, `==`, `!=`), `return True/False` literals,
-    auth/security guards, constants, UUID/secret assignments, function signatures, and
-    lockfile dependency entries across Python, Rust, TypeScript, JavaScript, Go, and lockfiles.
-    Runs in strictly O(L) time.
+    In `language="auto"` mode:
+      - Extracts code anchors (branch predicates, return literals, auth/security guards,
+        constants, UUID/secret assignments, function signatures, and lockfile pins) across
+        Python, Rust, TypeScript, JavaScript, Go, and lockfiles.
+      - Automatically runs `DocumentSalienceExtractor` when input is natural-language prose or
+        mixed documents (legal contracts, financial filings, specifications, agent transcripts)
+        to anchor exact IDs, dates, monetary/numeric thresholds, and negation/constraint clauses.
+    Pass `language="document"` for prose-only extraction or `language="code"` for code-only.
     """
 
     def __init__(self, max_records: int = 4096) -> None:
         self.max_records = int(max_records)
+        self.document_extractor = DocumentSalienceExtractor(max_records=max_records)
+
+    @staticmethod
+    def _looks_like_code(source_text: str) -> bool:
+        sample = source_text[:16384]
+        return len(_CODE_SIGNAL_RE.findall(sample)) >= 2
 
     def extract(self, source_text: str, language: str = "auto") -> List[SiteRecord]:
         if not source_text:
             return []
 
+        if language in ("document", "prose", "text"):
+            return self.document_extractor.extract(source_text)
+
         records: List[SiteRecord] = []
         seen_spans: set[Tuple[int, int]] = set()
 
         # Fast path for single-file valid Python AST (enriches enclosing function names & predicates)
-        if language in ("auto", "python") and len(source_text) <= 250_000:
+        if language in ("auto", "python", "code") and len(source_text) <= 250_000:
             ast_recs = self._extract_python_ast(source_text)
             for rec in ast_recs:
                 key = (rec.char_start, rec.char_end)
@@ -200,6 +385,16 @@ class SiteTableExtractor:
             if key not in seen_spans:
                 seen_spans.add(key)
                 records.append(rec)
+
+        # Automatically activate document/prose salience extraction for natural-language inputs
+        # (or hybrid mode), without diluting pure source-code repositories.
+        if language == "hybrid" or (language == "auto" and not self._looks_like_code(source_text)):
+            doc_recs = self.document_extractor.extract(source_text)
+            for rec in doc_recs:
+                key = (rec.char_start, rec.char_end)
+                if key not in seen_spans:
+                    seen_spans.add(key)
+                    records.append(rec)
 
         # Sort by priority descending, then position ascending, and bound output cleanly
         records.sort(key=lambda r: (-r.priority, r.char_start))
@@ -1021,7 +1216,7 @@ class AmbientSurprisalRouter:
         elif L > 0:
             window_excess[:] = float(spike_bits.sum().item())
 
-        # Extract SiteTable records (merge external Assure SiteTable + deterministic extractor)
+        # Extract structural salience records (merge caller-supplied table + built-in extractor)
         sites: List[SiteRecord] = coerce_site_records(site_table)
         if inferred_text:
             extracted = self.site_extractor.extract(inferred_text)
@@ -1103,9 +1298,9 @@ class AmbientSurprisalRouter:
                 pad_tokens=1 if offset_index is not None else 0,
             )
 
-            # Cap single span width while preserving full 16B/36-char UUID assignments & signatures
-            if rec.kind in ("secret_assignment", "auth_guard", "signature"):
-                max_span_toks = max(w_span * 4, 112)
+            # Cap single span width while preserving full 16B/36-char UUIDs, signatures, and clauses
+            if rec.kind in ("secret_assignment", "auth_guard", "signature", "document_id", "constraint_clause"):
+                max_span_toks = max(w_span * 4, 128)
             else:
                 max_span_toks = max(w_span * 3, 80)
             if t1 - t0 > max_span_toks:
@@ -1116,15 +1311,18 @@ class AmbientSurprisalRouter:
                 continue
 
             span_excess = float(spike_bits[t0:t1].sum().item())
-            # Secret assignments carry irreducible entropy even if model logits are uncalibrated
-            if rec.kind == "secret_assignment":
+            # Secret assignments and exact document IDs carry irreducible entropy even if logits are uncalibrated
+            if rec.kind in ("secret_assignment", "document_id"):
                 span_excess = max(span_excess, 56.0)
-            elif rec.kind == "auth_guard" or rec.is_critical:
+            elif rec.kind in ("auth_guard", "constraint_clause") or rec.is_critical:
                 span_excess = max(span_excess, 24.0)
 
-            is_crit = bool(rec.is_critical or rec.kind in ("secret_assignment", "auth_guard"))
+            is_crit = bool(
+                rec.is_critical
+                or rec.kind in ("secret_assignment", "auth_guard", "document_id", "constraint_clause")
+            )
             score = float(rec.priority) + 1.5 * span_excess
-            if rec.kind == "secret_assignment":
+            if rec.kind in ("secret_assignment", "document_id"):
                 score = max(score, 200.0 + span_excess)
             elif is_crit:
                 score = max(score, 165.0 + span_excess)
@@ -1147,10 +1345,10 @@ class AmbientSurprisalRouter:
         win_scores[is_noise] = 0.0
         min_peak = max(12.0, float(self.config.min_evict_excess_bits) * 0.75)
 
-        # Suppress regions already covered by high-priority SiteTable secret spans
+        # Suppress regions already covered by high-priority secret / document ID spans
         covered = torch.zeros(L, dtype=torch.bool)
         for c in candidates:
-            if c.kind == "secret_assignment":
+            if c.kind in ("secret_assignment", "document_id"):
                 covered[c.start_tok : c.end_tok] = True
 
         half_w = max(8, w_span // 2)
@@ -1201,3 +1399,7 @@ class AmbientSurprisalRouter:
 
         candidates.sort(key=lambda c: (-c.score, c.start_tok))
         return candidates
+
+
+# Domain-neutral alias for universal code + natural-language structural salience extraction
+StructuralSalienceExtractor = SiteTableExtractor

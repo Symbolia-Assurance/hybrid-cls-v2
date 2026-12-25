@@ -45,9 +45,11 @@ from .neocortex import (
 from .router import (
     AmbientSurprisalRouter,
     CandidateSpan,
+    DocumentSalienceExtractor,
     RoutingProfile,
     SiteRecord,
     SiteTableExtractor,
+    StructuralSalienceExtractor,
     coerce_site_records,
 )
 from .serving_router import (
@@ -69,7 +71,9 @@ __all__ = [
     "DEFAULT_LORA_TARGETS",
     "CLSV2Config",
     "AmbientSurprisalRouter",
+    "DocumentSalienceExtractor",
     "SiteTableExtractor",
+    "StructuralSalienceExtractor",
     "SiteRecord",
     "CandidateSpan",
     "RoutingProfile",

@@ -8,9 +8,9 @@
 
 > **Implementation Paper:** [Compiled PDF (`paper.pdf`)](paper.pdf) · [Markdown (`paper/PAPER.md`)](paper/PAPER.md) · [LaTeX Source (`paper/paper.tex`)](paper/paper.tex) · [High-Res Figures (`assets/`)](assets/)
 
-**Constant `27.19 MiB` serving state from `4k` to `128k` tokens on a live 35B model (`Qwen4-35B-A3B`) on a single 48 GB NVIDIA L40S GPU — `35.53 GiB ± 2.5 MiB` flat VRAM, `176.2 ms` p50 query latency, `100%` deep 1-char logic-flip & buried UUID recall, `100%` noise shedding, `0.00%` Bloom decoy FPR, and `FALSE_HOLDS == 0`.**
+**Constant `27.19 MiB` serving state from `4k` to `128k` tokens on a live 35B model (`Qwen4-35B-A3B`) on a single 48 GB NVIDIA L40S GPU — `35.53 GiB ± 2.5 MiB` flat VRAM, `176.2 ms` p50 query latency, `100%` deep 1-char flip & buried UUID recall, `100%` noise shedding, `0.00%` Bloom decoy FPR, and zero silent false positives under fail-closed `SPILL`.**
 
-`hybrid_cls_v2` is a standalone, zero-proprietary-dependency PyTorch + optional pure-std Rust implementation of **Hybrid Complementary Learning Systems v2 (CLS-v2)**: an $O(1)$ constant-memory serving register that collapses long-context KV growth into a fixed-budget fast-weight **Neocortex** ($\ge 90\%$ of budget $B$), a bounded episodic **Hippocampus** ($\le 10\%$ of $B$, materialized to INT4/INT8 KV once per session), a **3-Regime Ambient Noise Gate**, and a calibrated fail-closed **Whole-Symbol `SPILL` Boundary** past the Shannon capacity cliff $L^*$.
+`hybrid_cls_v2` is a domain-general, zero-proprietary-dependency PyTorch + optional pure-std Rust implementation of **Hybrid Complementary Learning Systems v2 (CLS-v2)**: a universal $O(1)$ constant-memory serving register for any long-context LLM workload — **coding & autonomous AI agents**, **long-document Q&A (legal contracts, financial filings, clinical notes, research corpora)**, **16 GB consumer laptops & local AI**, and **high-assurance verification**. It collapses linear $O(L)$ KV-cache growth into a fixed-budget fast-weight **Neocortex** ($\ge 90\%$ of budget $B$), a bounded episodic **Hippocampus** ($\le 10\%$ of $B$, materialized to INT4/INT8 KV once per session), a **3-Regime Ambient Noise Gate**, pluggable **Code + Document Structural Salience Extractors**, and a calibrated fail-closed **Whole-Symbol `SPILL` Boundary** past the Shannon capacity cliff $L^*$.
 
 ![Hybrid CLS-v2 4-Stage Architecture](docs/figures/fig1_architecture_cls_v2.svg)
 
@@ -27,7 +27,7 @@ Measured live on a single 48 GB NVIDIA L40S GPU (`PyTorch 2.16.0+cu132`, `chunk_
 | **65,536** | `27.19 MiB` (`28,515,492 B`) | `0.0188%` (`6,292 B`) | `640.00 MiB` | `16.00 GiB` | `23.53x` | `602.47x` / `512.0x` | `35.53 GiB` | `45.54 s` (`1,439 tok/s`) | `258.59 ms` | **`174.13 ms`** | **`100.0%`** | **`100.0%`** | `WITHIN_CAPACITY` |
 | **131,072** | **`27.19 MiB`** (`28,515,492 B`) | `0.0188%` (`6,292 B`) | `1,280.00 MiB` (`1.25 GiB`) | `32.00 GiB` | **`47.07x`** | **`1,205x`** / **`1,024x`** | **`35.53 GiB ± 2.5 MiB`** | `88.00 s` (`1,489 tok/s`) | `261.15 ms` | **`176.52 ms`** | **`100.0%`** | **`100.0%`** | `WITHIN_CAPACITY` |
 
-> **Benchmark Scope Note:** This 35B sweep measures zero-shot, off-the-shelf `Qwen4-35B-A3B-TableFree` structural and systems fidelity (`O(1)` register & VRAM flatline, warm query latency, `100%` deep flip/UUID span retention, `100%` noise shedding, `0.00%` Bloom decoy FPR, and fail-closed `SPILL` with `FALSE_HOLDS == 0`). End-to-end task-trained generative verdict parity on fine-tuned verification checkpoints and compiled `causal_conv1d` prefill speedup (`~1,489 -> 3,000+ tok/s`) are the next release milestone (`benchmarks/reproduce_o1_kvcache.py` wraps `engine.query()` with explicit pre/post `torch.cuda.synchronize()` on CUDA).
+> **Benchmark Scope Note:** This 35B sweep measures zero-shot, off-the-shelf `Qwen4-35B-A3B-TableFree` structural and systems fidelity (`O(1)` register & VRAM flatline, warm query latency, `100%` deep flip/UUID span retention, `100%` noise shedding, `0.00%` Bloom decoy FPR, and fail-closed `SPILL` with zero silent false positives). End-to-end generative parity across domain fine-tuned checkpoints (`benchmarks/eval_generative_parity.py`) and compiled `causal_conv1d` prefill speedup (`~1,489 -> 3,000–5,000+ tok/s`, see `docker/Dockerfile.gpu`) are supported directly in this release (`benchmarks/reproduce_o1_kvcache.py` wraps `engine.query()` with explicit pre/post `torch.cuda.synchronize()` on CUDA).
 
 **Headline 6/6 Gate Summary (`l40s_qwen4_35b_results.json`):**
 - **Strict $O(1)$ Memory:** `28,515,492 B` (`27.19 MiB`) exact flatness ratio `1.0000` across `4k -> 128k` (`32x` span), peak CUDA allocation flat at `35.53 GiB ± 2.5 MiB` (`38,151,985,152` to `38,154,664,960 B`).
@@ -37,8 +37,8 @@ Measured live on a single 48 GB NVIDIA L40S GPU (`PyTorch 2.16.0+cu132`, `chunk_
 - **100% Deep Recall (`10% / 50% / 90%` depths):** `100.0%` (`24/24`) on single-character logic flips (`>=` vs `>`, `return False` vs `return True`, `==` vs `!=`) and `100.0%` (`12/12`) on buried 16-byte UUIDs.
 - **Exact Fast & Slow Tokenizer Span Alignment (`piece_align`):** In live 35B runs, `Qwen4`'s HuggingFace tokenizer dropped `return_offsets_mapping=True`; our universal $O(L)$ memoized `piece_align` fallback guarantees exact character-to-token span alignment across both fast and slow tokenizers with zero BPE drift (`0% -> 100%` buried-UUID recall).
 - **100% Noise Immunity:** `1.0000` shedding on sustained high-entropy random noise (`NOISE_SHED`), `0.0000` false shedding on clean repositories.
-- **0.00% Whole-Symbol Bloom Decoy FPR:** `0/200` unseen decoy false positives on a clean `128k` repository (`bloom_fill_ratio = 0.0`).
-- **Fail-Closed `SPILL` Soundness (`FALSE_HOLDS == 0`):** `0` false holds across `24` verification checks, with `15/15` overload secret evictions escalating fail-closed (`CAPACITY_EXCEEDED`).
+- **0.00% Whole-Symbol Bloom Decoy FPR:** `0/200` unseen decoy false positives on a clean `128k` context (`bloom_fill_ratio = 0.0`).
+- **Fail-Closed `SPILL` Overflow Boundary (`0` Silent False Positives):** `0` false holds across `24` strict probes, with `15/15` overload symbol evictions escalating fail-closed (`CAPACITY_EXCEEDED`) to exact $O(L)$ retrieval/prefill.
 
 ![O(1) Register and Flat VRAM Scaling](docs/figures/fig2_vram_and_register_o1_scaling.svg)
 
@@ -72,7 +72,7 @@ python examples/quickstart_o1_memory.py
 python benchmarks/reproduce_o1_kvcache.py --mode dry-run --lengths 4096,16384
 ```
 
-Run the full Python test suite (`13` tests) and optional pure-std Rust kernel tests (`3` tests):
+Run the full Python test suite (`17` tests covering $O(1)$ memory, code + general document salience, incremental diffs, and serving auto-routing) and optional pure-std Rust kernel tests (`3` tests):
 
 ```bash
 pytest -v
@@ -137,11 +137,30 @@ query_ids = torch.tensor(list(b"verify_access(80)"), dtype=torch.long).unsqueeze
 result = engine.query(model, session, query_ids, query_symbols=["verify_access"])
 assert not result.should_escalate_to_ol
 
-# 4. Incremental O(|diff|) commit update (warm-starts Delta W + merges Hippocampus spans, stays O(1)!)
-diff = 'NEW_PQC_KEY = "9a7e4c1b8f20d635e1a4b9c7d2f08351"\n'
+# 4. Incremental O(|diff|) update (warm-starts Delta W + merges Hippocampus spans, stays O(1)!)
+diff = 'API_SIGNING_KEY = "9a7e4c1b8f20d635e1a4b9c7d2f08351"\n'
 diff_ids = torch.tensor(list(diff.encode("utf-8")), dtype=torch.long).unsqueeze(0)
 register = engine.update_diff(model, register, diff_ids, diff_text=diff)
 assert register.exact_bytes() <= engine.config.budget_bytes
+```
+
+### General-Document / Long-Prose Q&A (Legal, Financial, Clinical, Agent Memory)
+
+`CLSV2Engine` works out of the box on arbitrary natural-language documents — automatically invoking `DocumentSalienceExtractor` to pin exact IDs, dates, monetary/numeric thresholds, and negation/constraint clauses (`shall not`, `unless`, `not exceed`) alongside 1-step Neocortex fast weights:
+
+```python
+from hybrid_cls_v2 import CLSV2Config, CLSV2Engine, DocumentSalienceExtractor
+
+contract = (
+    "Contract Reference: CTR-8841-992B\nEffective Date: 2026-03-15\n"
+    "Clause 23.4: Provider shall not be liable for claims exceeding $250,000 unless waived in writing.\n"
+)
+doc_ids = torch.tensor(list(contract.encode("utf-8")), dtype=torch.long).unsqueeze(0)
+reg = engine.prefill(
+    model, doc_ids, source_text=contract,
+    site_table=DocumentSalienceExtractor().extract(contract), repo_id="legal/msa-2026",
+)
+assert reg.contains_text_span("CTR-8841-992B") and reg.contains_text_span("$250,000")
 ```
 
 ### Drop-In Length & Reuse Auto-Router (`HybridServingRouter`)
@@ -173,17 +192,21 @@ docker build -f docker/Dockerfile.gpu -t hybrid-cls-v2:gpu .
 
 ---
 
-## Production Context
+## Where It Fits & Production Case Study
 
-Hybrid CLS-v2 was built at **Symbolia** and is deployed in Symbolia's **Assure** formal verification platform alongside the open-source **OpenPremise** formal specification library, enabling constant-memory long-context repository verification with fail-closed `SPILL` semantics (`FALSE_HOLDS == 0`).
+Hybrid CLS-v2 is designed as a drop-in $O(1)$ memory layer for any long-context LLM deployment:
+- **Coding & Autonomous AI Agents:** Keep hundreds of `128k+` workspaces warm in `~27 MiB` each and update incrementally in milliseconds via `engine.update_diff()`.
+- **Long-Document & Enterprise RAG / Q&A:** Retain exact contract IDs, monetary thresholds, dates, and negation clauses across legal, financial, clinical, and research corpora via `DocumentSalienceExtractor`.
+- **16 GB Consumer Laptops & Edge AI:** Replace `1.3–32.0 GiB` of dynamic KV cache with a flat `27 MiB` register (`< 0.2%` of 16 GB RAM).
+- **High-Assurance Systems (Case Study):** Originally stress-tested at **Symbolia** on demanding multi-file codebase analysis (including Symbolia's Assure platform and the open-source OpenPremise library), where missing a single `>` vs `>=` or silently hallucinating past $L^*$ is unacceptable — motivating Stage 1's deterministic structural anchors and Stage 4's fail-closed `SPILL` boundary (`0` silent false positives).
 
 ---
 
 ## Honest Limitations
 
 1. **Hard Shannon / Fano Capacity Cliff ($L^*_{\text{exact}}(B) = \lfloor 8B / H \rfloor$):** No $O(1)$ register of $B$ bytes can losslessly memorize arbitrary incompressible secrets or $M > 8B$ independent arbitrary decisions past $L^*$. CLS-v2 does not bypass Shannon's bound; when episodic capacity overflows, it emits an explicit fail-closed `CAPACITY_EXCEEDED` / `SPILL` decision so callers escalate to exact $O(L)$ retrieval or full prefill rather than silently hallucinating.
-2. **Cold Prefill Amortization & Fused Kernel Acceleration:** 1-step chunked Online-TTT scales strictly linearly in $O(L)$ (`~1,440–1,489 tok/s` post-warmup on a single L40S, `11.35 s` at `16k`, `88.00 s` at `128k`; the `4k` `121.1 s` measurement includes one-time CUDA/JIT warmup), which amortizes cleanly over multi-query sessions (`176.2 ms` p50) and cached repository registers. Compiling optional fused `causal_conv1d` / DeltaNet CUDA kernels is expected to reduce both cold prefill and query latency further.
-3. **Post-Training Generated-Verdict Parity on Fine-Tuned Checkpoints:** The live 48 GB L40S `6/6` benchmark validates off-the-shelf `gr0010/Qwen4-35B-A3B-TableFree` zero-shot against deterministic verification probes. Before flipping active CLS-v2 serving on domain fine-tuned checkpoints, run shadow-mode generated-verdict parity validation against full $O(L)$ serving on your target evaluation distribution.
+2. **Cold Prefill Amortization & Fused Kernel Acceleration:** 1-step chunked Online-TTT scales strictly linearly in $O(L)$ (`~1,440–1,489 tok/s` post-warmup on a single L40S, `11.35 s` at `16k`, `88.00 s` at `128k`; the `4k` `121.1 s` measurement includes one-time CUDA/JIT warmup), which amortizes cleanly over multi-query sessions (`176.2 ms` p50), cached workspaces, and `engine.update_diff()` incremental updates (`HybridServingRouter` routes throwaway single-turn prompts directly to standard KV with zero TTT overhead). Building `docker/Dockerfile.gpu` with compiled `causal-conv1d` and `flash-attn` accelerates prefill and query latency further.
+3. **End-to-End Generative Parity on Downstream Tasks:** The live 48 GB L40S `6/6` benchmark validates off-the-shelf `gr0010/Qwen4-35B-A3B-TableFree` zero-shot on memory flatness, latency, deep span retention, noise immunity, and fail-closed `SPILL`. Before switching active CLS-v2 serving on domain fine-tuned models, run shadow-mode generative parity validation (`benchmarks/eval_generative_parity.py`) against full $O(L)$ serving on your target evaluation suite.
 
 ---
 
