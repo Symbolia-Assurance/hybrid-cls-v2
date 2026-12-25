@@ -542,8 +542,15 @@ class NeocortexFastWeights:
         token_ids: torch.Tensor,
         neo_gate: Optional[torch.Tensor] = None,
         hidden_summary: Optional[torch.Tensor] = None,
+        base_packed: Optional[PackedNeocortex] = None,
+        retention_decay: float = 0.96,
     ) -> Tuple[PackedNeocortex, Dict[str, float]]:
-        """Run O(L) chunked Neocortex adaptation and return strictly O(1) PackedNeocortex."""
+        """Run O(L) chunked Neocortex adaptation and return strictly O(1) PackedNeocortex.
+
+        When `base_packed` is supplied (incremental diff update), warm-starts LoRA weights
+        from `base_packed` with EMA `retention_decay` instead of resetting from scratch,
+        running Online-TTT strictly over the diff tokens in O(|diff|) time.
+        """
         if self.config.fp32_router_guard:
             enforce_fp32_routers(model, strict=False)
 
@@ -560,6 +567,14 @@ class NeocortexFastWeights:
             dtype=self.config.neocortex_dtype,
         )
         if plan.rank == 0 or len(plan.targets) == 0 or L <= 1:
+            if base_packed is not None and base_packed.plan == plan:
+                cloned = PackedNeocortex(
+                    plan=base_packed.plan,
+                    q_weights=base_packed.q_weights.detach().cpu().contiguous().clone(),
+                    scales=base_packed.scales.detach().cpu().contiguous().clone(),
+                    is_zero=base_packed.is_zero,
+                )
+                return cloned, {"ttt_steps_run": 0.0, "ttt_chunks_skipped_noise": 0.0, "neocortex_flops": 0.0}
             packed = PackedNeocortex(
                 plan=plan,
                 q_weights=torch.zeros(0, dtype=torch.int8),
@@ -568,8 +583,20 @@ class NeocortexFastWeights:
             )
             return packed, {"ttt_steps_run": 0.0, "ttt_chunks_skipped_noise": 0.0, "neocortex_flops": 0.0}
 
-        # Complete Regime-3 noise immunity: if entire prefix is shed, return exact zero Delta W!
+        # Complete Regime-3 noise immunity: if entire prefix/diff is shed, preserve base_packed or return exact zero!
         if neo_gate is not None and float(neo_gate.mean().item()) < 0.02:
+            if base_packed is not None and base_packed.plan == plan:
+                cloned = PackedNeocortex(
+                    plan=base_packed.plan,
+                    q_weights=base_packed.q_weights.detach().cpu().contiguous().clone(),
+                    scales=base_packed.scales.detach().cpu().contiguous().clone(),
+                    is_zero=base_packed.is_zero,
+                )
+                return cloned, {
+                    "ttt_steps_run": 0.0,
+                    "ttt_chunks_skipped_noise": float(math.ceil(L / max(self.config.chunk_size, 1))),
+                    "neocortex_flops": 0.0,
+                }
             zero_adapters = {
                 spec.module_name: (
                     torch.zeros((plan.rank, spec.d_in), dtype=torch.float32),
@@ -584,13 +611,29 @@ class NeocortexFastWeights:
                 "neocortex_flops": 0.0,
             }
 
-        # Step (a): 1-pass Amortized Hypernetwork Delta W_0 initialization
-        if self.config.use_hypernet_init:
+        scale = float(self.config.lora_alpha) / math.sqrt(max(plan.rank, 1))
+
+        # Step (a): Warm-start from base_packed (incremental diff) OR 1-pass Amortized Hypernetwork Delta W_0
+        if (
+            base_packed is not None
+            and not base_packed.is_zero
+            and base_packed.plan == plan
+        ):
+            raw_unpacked = base_packed.unpack(device=device, dtype=torch.float32)
+            inv_scale = 1.0 / max(abs(scale), 1e-8)
+            decay = float(max(0.0, min(1.0, retention_decay)))
+            adapters = {}
+            for spec in plan.targets:
+                a_u, b_u = raw_unpacked[spec.module_name]
+                # Remove packed scale before TTT (re-applied during _pack_adapters) and apply gentle retention decay
+                adapters[spec.module_name] = (
+                    a_u.detach().clone(),
+                    (b_u * inv_scale * decay).detach().clone(),
+                )
+        elif self.config.use_hypernet_init:
             adapters = self.hypernet_init.initialize(plan, hidden_summary, device=device)
         else:
             adapters = self.hypernet_init.initialize(plan, None, device=device)
-
-        scale = float(self.config.lora_alpha) / math.sqrt(max(plan.rank, 1))
         total_flops = 0.0
         steps_run = 0
         chunks_skipped_noise = 0

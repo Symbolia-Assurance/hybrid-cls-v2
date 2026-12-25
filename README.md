@@ -136,6 +136,39 @@ session = engine.materialize_session(model, register)
 query_ids = torch.tensor(list(b"verify_access(80)"), dtype=torch.long).unsqueeze(0)
 result = engine.query(model, session, query_ids, query_symbols=["verify_access"])
 assert not result.should_escalate_to_ol
+
+# 4. Incremental O(|diff|) commit update (warm-starts Delta W + merges Hippocampus spans, stays O(1)!)
+diff = 'NEW_PQC_KEY = "9a7e4c1b8f20d635e1a4b9c7d2f08351"\n'
+diff_ids = torch.tensor(list(diff.encode("utf-8")), dtype=torch.long).unsqueeze(0)
+register = engine.update_diff(model, register, diff_ids, diff_text=diff)
+assert register.exact_bytes() <= engine.config.budget_bytes
+```
+
+### Drop-In Length & Reuse Auto-Router (`HybridServingRouter`)
+
+Route short single-shot prompts (`L < 8192`, `queries == 1`) directly to native standard KV (zero TTT overhead) while routing long contexts and multi-query sessions automatically to Hybrid CLS-v2 with fail-closed `SPILL` fallback:
+
+```python
+from hybrid_cls_v2 import HybridServingRouter, ServingRouterConfig
+
+router = HybridServingRouter(
+    router_config=ServingRouterConfig(min_cls_tokens=8192, min_reuse_queries=2)
+)
+out = router.query_context(
+    model, token_ids, query_ids, session_key="org/repo", expected_queries=4, source_text=source
+)
+print(out.backend_used, out.route.reason, out.escalated_from_spill)
+```
+
+### End-to-End Generative Parity & Fast-Kernel GPU Docker (`causal_conv1d` + `flash-attn`)
+
+```bash
+# Measure next-token KL, greedy token agreement, and update_diff() speedup (CPU or 1-GPU):
+python3 benchmarks/eval_generative_parity.py --mode dry-run
+python3 benchmarks/eval_generative_parity.py --mode gpu --model-id Qwen/Qwen2.5-7B-Instruct
+
+# Build pre-baked GPU container with compiled causal_conv1d + FlashAttention-2 (3,000-5,000+ tok/s prefill):
+docker build -f docker/Dockerfile.gpu -t hybrid-cls-v2:gpu .
 ```
 
 ---

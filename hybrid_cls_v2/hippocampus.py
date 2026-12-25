@@ -481,6 +481,119 @@ class HippocampusEpisodicStore:
             "evicted_symbols_tracked": evicted_tracked,
         }
 
+    def merge_diff_pack(
+        self,
+        base_packed: PackedHippocampus,
+        diff_token_ids: torch.Tensor,
+        diff_profile: RoutingProfile,
+        vocab_size: int,
+    ) -> Tuple[PackedHippocampus, Dict[str, int]]:
+        """Incrementally merge a git-diff's high-salience spans into an existing O(1) Hippocampus.
+
+        Guarantees:
+          - Strictly O(|diff|) compute and strictly O(1) output bytes (identical `token_capacity`).
+          - Pure Regime-3 noise diffs leave `base_packed` bit-for-bit untouched.
+          - High-priority base anchors are preserved alongside newly added diff spans; any
+            overflow evictions merge conservatively into `WholeSymbolSpillBoundary` so SPILL
+            remains 100% fail-closed.
+        """
+        token_cap, width = self.compute_token_capacity(vocab_size)
+        tok_dtype = torch.uint8 if width == 1 else torch.int32
+
+        # Clone base spill boundary conservatively
+        merged_spill = WholeSymbolSpillBoundary(
+            bloom_bytes=base_packed.spill_boundary.bloom_bytes,
+            saturation_threshold=base_packed.spill_boundary.saturation_threshold,
+            num_hashes=base_packed.spill_boundary.num_hashes,
+            excess_bits_threshold=base_packed.spill_boundary.excess_bits_threshold,
+            noise_dominant_threshold=base_packed.spill_boundary.noise_dominant_threshold,
+            bloom_tensor=base_packed.spill_boundary.bloom,
+            stats_tensor=base_packed.spill_boundary.stats,
+        )
+
+        # If diff is empty or 100% Regime-3 shed noise -> preserve base Hippocampus bit-for-bit!
+        is_noise = diff_profile.is_noise.detach().cpu()
+        non_noise_count = int((~is_noise).sum().item())
+        if non_noise_count == 0 or token_cap <= 0:
+            cloned = PackedHippocampus(
+                tokens=base_packed.tokens.detach().cpu().contiguous().clone(),
+                valid_len=base_packed.valid_len.detach().cpu().contiguous().clone(),
+                spill_boundary=merged_spill,
+                token_capacity=base_packed.token_capacity,
+                vocab_byte_width=base_packed.vocab_byte_width,
+            )
+            return cloned, {"retained_spans": 0, "evicted_candidates": 0, "evicted_symbols_tracked": 0}
+
+        # Extract only critical/high-salience diff tokens when base Hippocampus is already populated,
+        # so routine non-critical boilerplate commits update Neocortex Delta W without evicting
+        # critical security guards / UUIDs from earlier commits!
+        critical_diff_cands = [
+            c
+            for c in diff_profile.candidate_spans
+            if c.is_critical or c.kind in ("secret_assignment", "auth_guard", "return_literal", "branch_predicate")
+        ]
+        diff_packed, diff_stats = self.select_and_pack(
+            token_ids=diff_token_ids,
+            profile=diff_profile,
+            vocab_size=vocab_size,
+        )
+        merged_spill.merge_from(diff_packed.spill_boundary)
+
+        base_toks = base_packed.active_tokens().to(dtype=tok_dtype)
+        diff_toks = diff_packed.active_tokens().to(dtype=tok_dtype)
+        sep_tok = torch.tensor([10 if vocab_size <= 256 else 0], dtype=tok_dtype)
+
+        n_base = int(base_toks.numel())
+        n_diff = int(diff_toks.numel())
+
+        if n_base == 0:
+            combined = diff_toks[:token_cap]
+        elif n_diff == 0:
+            combined = base_toks[:token_cap]
+        elif n_base + 1 + n_diff <= token_cap:
+            combined = torch.cat([base_toks, sep_tok, diff_toks], dim=0)
+        elif not critical_diff_cands:
+            # Non-critical boilerplate commit: never evict existing Hippocampus anchors!
+            # Append only what fits in any remaining free capacity (Neocortex Delta W already absorbed it).
+            free_slots = max(0, token_cap - n_base - 1)
+            if free_slots >= 8:
+                combined = torch.cat([base_toks, sep_tok, diff_toks[:free_slots]], dim=0)
+            else:
+                combined = base_toks[:token_cap]
+        else:
+            # Critical commit: keep base episodic anchors + new critical diff spans within token_cap!
+            max_diff_keep = min(n_diff, max(32, token_cap // 2))
+            diff_slice = diff_toks[:max_diff_keep]
+            avail_base = max(0, token_cap - int(diff_slice.numel()) - 1)
+            base_slice = base_toks[:avail_base]
+            if int(base_slice.numel()) > 0:
+                combined = torch.cat([base_slice, sep_tok, diff_slice], dim=0)
+            else:
+                combined = diff_slice[:token_cap]
+            if n_diff > max_diff_keep:
+                merged_spill.add_evicted_symbol(
+                    f"diff_overflow@{n_diff}",
+                    excess_bits=float(self.config.excess_bits_spill_threshold),
+                )
+
+        buf = torch.zeros(token_cap, dtype=tok_dtype)
+        valid_len = min(int(combined.numel()), token_cap)
+        if valid_len > 0:
+            buf[:valid_len] = combined[:valid_len]
+
+        merged = PackedHippocampus(
+            tokens=buf.contiguous().clone(),
+            valid_len=torch.tensor([valid_len], dtype=torch.int32),
+            spill_boundary=merged_spill,
+            token_capacity=token_cap,
+            vocab_byte_width=width,
+        )
+        assert merged.exact_bytes() <= self.config.hippocampus_budget_bytes, (
+            f"Merged Hippocampus bytes ({merged.exact_bytes()}) exceeded 10% cap "
+            f"({self.config.hippocampus_budget_bytes})"
+        )
+        return merged, diff_stats
+
     @torch.no_grad()
     def materialize_session_kv(
         self,

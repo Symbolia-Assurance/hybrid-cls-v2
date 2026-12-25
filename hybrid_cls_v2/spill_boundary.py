@@ -183,6 +183,19 @@ class WholeSymbolSpillBoundary:
     def set_noise_shed_ratio(self, ratio: float) -> None:
         self.stats[2] = float(max(0.0, min(1.0, ratio)))
 
+    def merge_from(self, other: "WholeSymbolSpillBoundary") -> None:
+        """Merge another O(1) spill boundary into self (bitwise-OR Bloom + conservative stats)."""
+        if other.bloom_bytes != self.bloom_bytes:
+            raise ValueError(
+                f"Cannot merge WholeSymbolSpillBoundary of mismatched size "
+                f"({self.bloom_bytes} vs {other.bloom_bytes})"
+            )
+        self.bloom = torch.bitwise_or(self.bloom, other.bloom).detach().cpu().contiguous().clone()
+        self.stats[0] = float(self.stats[0].item()) + float(other.stats[0].item())
+        self.stats[1] = float(self.stats[1].item()) + float(other.stats[1].item())
+        if other.bloom_saturated or (self.bloom_fill_ratio > self.saturation_threshold):
+            self.stats[3] = 1.0
+
     @property
     def evicted_symbol_count(self) -> int:
         return int(round(float(self.stats[0].item())))

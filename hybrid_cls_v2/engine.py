@@ -442,6 +442,123 @@ class CLSV2Engine:
 
         return register
 
+    def update_diff(
+        self,
+        model: nn.Module,
+        base_register: CLSV2Register,
+        diff_token_ids: torch.Tensor,
+        diff_text: Optional[str] = None,
+        diff_site_table: Optional[Sequence[Any]] = None,
+        offset_mapping: Optional[Sequence[Tuple[int, int]]] = None,
+        retention_decay: float = 0.96,
+    ) -> CLSV2Register:
+        """Incrementally update an existing O(1) CLSV2Register on a git diff in O(|diff|) time.
+
+        Avoids full-repository re-prefill on every commit while preserving strict O(1) register
+        bytes (<= B, Hippocampus <= 10% B), per-repo HMAC isolation, Regime-3 noise immunity,
+        and fail-closed WholeSymbolSpillBoundary semantics.
+        """
+        t0 = time.perf_counter()
+
+        if diff_token_ids.ndim == 1:
+            diff_token_ids = diff_token_ids.unsqueeze(0)
+        if diff_token_ids.ndim != 2 or diff_token_ids.shape[0] != 1:
+            raise ValueError(
+                f"Expected diff_token_ids shape [1, D] or [D], got {tuple(diff_token_ids.shape)}"
+            )
+
+        if not base_register.verify_isolation(
+            base_register.repo_id, hmac_key=self.config.isolation_hmac_key
+        ):
+            raise ValueError("base_register failed HMAC-SHA256 isolation check before update_diff()")
+
+        if self.config.fp32_router_guard:
+            enforce_fp32_routers(model, strict=False)
+
+        D = int(diff_token_ids.shape[1])
+        vocab_size = infer_vocab_size(model)
+
+        # Stage 1: O(|diff|) 3-Regime routing + SiteTable extraction on diff only
+        diff_profile = self.router.route(
+            model=model,
+            token_ids=diff_token_ids,
+            source_text=diff_text,
+            site_table=diff_site_table,
+            collect_hidden_summary=False,
+            offset_mapping=offset_mapping,
+        )
+
+        # Stage 2: Warm-started O(|diff|) Neocortex update with retention decay
+        packed_neo, neo_stats = self.neocortex.prefill(
+            model=model,
+            token_ids=diff_token_ids,
+            neo_gate=diff_profile.neo_gate,
+            hidden_summary=None,
+            base_packed=base_register.neocortex,
+            retention_decay=retention_decay,
+        )
+
+        # Stage 3 + Stage 4: Incremental Hippocampus span merge + conservative SpillBoundary merge
+        packed_hip, hip_stats = self.hippocampus.merge_diff_pack(
+            base_packed=base_register.hippocampus,
+            diff_token_ids=diff_token_ids,
+            diff_profile=diff_profile,
+            vocab_size=vocab_size,
+        )
+
+        repo_id = base_register.repo_id
+        repo_hash = base_register.repo_id_hash
+        neo_blob = packed_neo.to_bytes()
+        hip_blob = packed_hip.to_bytes()
+        iso_tag = _compute_isolation_tag(
+            repo_hash, neo_blob, hip_blob, self.config.isolation_hmac_key
+        )
+
+        update_ms = (time.perf_counter() - t0) * 1000.0
+        diff_flops = float(diff_profile.flops + neo_stats.get("neocortex_flops", 0.0))
+
+        prev_meta = dict(base_register.meta)
+        meta: Dict[str, float] = {
+            "prefix_len": float(prev_meta.get("prefix_len", 0.0)) + float(D),
+            "last_diff_len": float(D),
+            "last_diff_update_ms": float(update_ms),
+            "last_diff_flops": diff_flops,
+            "diff_updates_applied": float(prev_meta.get("diff_updates_applied", 0.0)) + 1.0,
+            "prefill_ms": float(prev_meta.get("prefill_ms", 0.0)),
+            "prefill_flops": float(prev_meta.get("prefill_flops", 0.0)) + diff_flops,
+            "noise_shed_ratio": float(diff_profile.noise_shed_ratio),
+            "retained_spans": float(hip_stats.get("retained_spans", 0)),
+            "evicted_candidates": float(hip_stats.get("evicted_candidates", 0)),
+            "hippocampus_valid_tokens": float(packed_hip.num_valid_tokens),
+            "ttt_steps_run": float(neo_stats.get("ttt_steps_run", 0.0)),
+            "ttt_chunks_skipped_noise": float(neo_stats.get("ttt_chunks_skipped_noise", 0.0)),
+            "lora_rank": float(neo_stats.get("lora_rank", prev_meta.get("lora_rank", 0.0))),
+            "lora_target_count": float(
+                neo_stats.get("lora_target_count", prev_meta.get("lora_target_count", 0.0))
+            ),
+        }
+
+        updated = CLSV2Register(
+            config=self.config,
+            neocortex=packed_neo,
+            hippocampus=packed_hip,
+            repo_id=repo_id,
+            repo_id_hash=repo_hash,
+            isolation_tag=iso_tag,
+            meta=meta,
+        )
+
+        if updated.hippocampus_bytes() > self.config.hippocampus_budget_bytes:
+            raise RuntimeError(
+                f"Updated Hippocampus bytes ({updated.hippocampus_bytes()}) > 10% budget "
+                f"({self.config.hippocampus_budget_bytes})"
+            )
+        if updated.exact_bytes() > self.config.budget_bytes:
+            raise RuntimeError(
+                f"Updated Register bytes ({updated.exact_bytes()}) > budget ({self.config.budget_bytes})"
+            )
+        return updated
+
     @torch.no_grad()
     def materialize_session(
         self,

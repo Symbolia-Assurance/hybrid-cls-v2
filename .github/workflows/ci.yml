@@ -31,6 +31,12 @@ jobs:
             --mode dry-run \
             --lengths 4096,16384 \
             --output /tmp/dry_run_ci.json
+      - name: Run generative parity & incremental diff check
+        run: |
+          python benchmarks/eval_generative_parity.py \
+            --mode dry-run \
+            --context-length 4096 \
+            --output /tmp/parity_ci.json
 
   rust-fast-kernels:
     runs-on: ubuntu-latest

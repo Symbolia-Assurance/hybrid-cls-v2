@@ -29,7 +29,7 @@ from .hippocampus import (
     SessionKVCache,
     quantize_kv_cache,
 )
-from .model_compat import Qwen4HybridMiniConfig, Qwen4HybridMiniModel
+from .model_compat import Qwen4HybridMiniConfig, Qwen4HybridMiniModel, model_forward
 from .neocortex import (
     AmortizedHypernetInit,
     NeocortexBudgetPlan,
@@ -50,13 +50,19 @@ from .router import (
     SiteTableExtractor,
     coerce_site_records,
 )
+from .serving_router import (
+    HybridServingRouter,
+    RoutedQueryOutput,
+    ServingRouteDecision,
+    ServingRouterConfig,
+)
 from .spill_boundary import (
     SpillDecision,
     WholeSymbolSpillBoundary,
     normalize_symbol,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
@@ -91,6 +97,11 @@ __all__ = [
     "CLSV2Session",
     "CLSV2QueryResult",
     "measure_physical_tensor_bytes",
+    "HybridServingRouter",
+    "ServingRouterConfig",
+    "ServingRouteDecision",
+    "RoutedQueryOutput",
     "Qwen4HybridMiniConfig",
     "Qwen4HybridMiniModel",
+    "model_forward",
 ]
