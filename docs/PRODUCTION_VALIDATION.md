@@ -64,9 +64,9 @@ Across 6 realistic multi-domain documents (`12.3%–16.0%` token budget, `chunk_
 
 | Gate | Requirement | Live L40S Result | Status |
 |---|---|---|---:|
-| **Gate 1 — Strict $O(1)$ Memory** | Flat register $\le B$ (ratio $\le 1.05$), Hippocampus $\le 10\% B$, vs. linear $O(L)$ FP8 KV | `flatness_ratio = 1.0000` (`28,515,492 B` exact across `4k..128k`), `max_hippocampus_fraction = 0.000188`, Model FP8 KV grew `32.0x`, Peak VRAM `35.53 GiB ± 2.5 MiB` (`38,151,985,152`–`38,154,664,960 B`) | **PASS** |
+| **Gate 1 — Strict `O(1)` Memory** | Flat register ≤ `B` (ratio ≤ `1.05`), Hippocampus ≤ `10% B`, vs. linear `O(L)` FP8 KV | `flatness_ratio = 1.0000` (`28,515,492 B` exact across `4k..128k`), `max_hippocampus_fraction = 0.000188`, Model FP8 KV grew `32.0x`, Peak VRAM `35.53 GiB ± 2.5 MiB` (`38,151,985,152`–`38,154,664,960 B`) | **PASS** |
 | **Gate 2 — Latency `< 300 ms` p50** | Once-per-session `materialize_session()`, `< 300 ms` query p50 | `overall_p50_ms = 176.233 ms` (`max_per_length_p50_ms = 177.125 ms`), `max_hippocampus_prefill_calls_per_session = 1`, `used_session_kv_cache_all_hits = true` | **PASS** |
-| **Gate 3 — Deep Flip & UUID Recall** | $\ge 90\%$ deep 1-char logic-flip & buried 16-byte UUID recall across `10%/50%/90%` depths | `logic_flip_recall = 1.0000` (`24/24`), `buried_uuid_recall = 1.0000` (`12/12`), `combined_recall = 1.0000` (`36/36`) | **PASS** |
+| **Gate 3 — Deep Flip & UUID Recall** | ≥ `90%` deep 1-char logic-flip & buried 16-byte UUID recall across `10%/50%/90%` depths | `logic_flip_recall = 1.0000` (`24/24`), `buried_uuid_recall = 1.0000` (`12/12`), `combined_recall = 1.0000` (`36/36`) | **PASS** |
 | **Gate 4 — Noise Shedding** | `100%` sustained noise shedding & `0%` false shedding on clean repos | `pure_noise_shed_ratio = 1.0000` (`NOISE_SHED`), `clean_repo_max_false_shed_ratio = 0.0000` | **PASS** |
 | **Gate 5 — Bloom Decoy FPR** | `< 1%` whole-symbol Bloom decoy FPR on clean `128k` repo (`200` unseen decoys) | `decoy_fpr = 0.0000` (`0/200`), `bloom_fill_ratio = 0.0`, `evicted_symbol_count = 0` | **PASS** |
 | **Gate 6 — Fail-Closed `SPILL` (`FALSE_HOLDS == 0`)** | `FALSE_HOLDS == 0` end-to-end + `CAPACITY_EXCEEDED` escalation on 40-secret overload | `false_holds = 0` (`0/24` checks), `overload_triggered_spill = true` (`CAPACITY_EXCEEDED`, `15` evicted symbols, `15` spill escalations) | **PASS** |
