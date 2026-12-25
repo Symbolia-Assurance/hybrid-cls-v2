@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hybrid-cls-v2"
+version = "1.0.0"
+description = "Hybrid CLS-v2 O(1) Constant-Memory KV-Cache and Fast-Weight Prefill Engine"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Symbolia" },
+]
+keywords = [
+    "kv-cache",
+    "constant-memory",
+    "fast-weights",
+    "test-time-training",
+    "complementary-learning-systems",
+    "long-context",
+    "llm-inference",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+gpu = [
+    "transformers>=4.45.0",
+    "accelerate>=0.34.0",
+]
+
+[tool.setuptools]
+packages = ["hybrid_cls_v2"]
+
+[tool.pytest.ini_options]
+testpaths = ["hybrid_cls_v2/tests"]
+addopts = "-q"

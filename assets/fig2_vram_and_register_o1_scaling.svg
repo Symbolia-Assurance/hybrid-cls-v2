@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Hybrid CLS-v2 Live 48 GB L40S O(1) Memory &amp; Latency Scaling (4k to 128k)</title>
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="emeraldGlow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#94A3B8"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#10B981"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#F43F5E"/>
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#A78BFA"/>
+    </marker>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="44" y="28" width="142" height="26" rx="13" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="115" y="45" fill="#34D399" font-size="11.5" font-weight="700" letter-spacing="0.8" text-anchor="middle">LIVE 35B BENCH</text>
+  <text x="200" y="49" fill="#F8FAFC" font-size="25" font-weight="800">O(1) Constant Memory &amp; Sub-180ms Latency on Live 48 GB L40S (35B Zero-Shot)</text>
+  <text x="44" y="77" fill="#94A3B8" font-size="13.5">Model: gr0010/Qwen4-35B-A3B-TableFree@da45ea60c49a · Budget cap: 32 MiB · Exact sweep: 4k → 16k → 64k → 128k tokens · 6/6 Production Gates PASS</text>
+  <line x1="44" y1="92" x2="1556" y2="92" stroke="#334155" stroke-width="1"/>
+  <rect x="44" y="112" width="816" height="656" rx="12" fill="#111827" stroke="#334155" stroke-width="1.2"/>
+  <text x="68" y="146" fill="#F8FAFC" font-size="18" font-weight="800">A. Per-Session KV / Register Footprint vs. Context Length</text>
+  <text x="68" y="168" fill="#94A3B8" font-size="13">Log scale (MiB) · Hybrid CLS-v2 stays bit-exact flat at 27.19 MiB (ratio = 1.000) while KV scales 32×</text>
+  <line x1="136" y1="616.1" x2="818" y2="616.1" stroke="#273549" stroke-dasharray="4,4" stroke-width="1"/>
+  <text x="124" y="620.6" fill="#94A3B8" font-size="12" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">16 MiB</text>
+  <line x1="136" y1="580.9" x2="818" y2="580.9" stroke="#1E4D3B" stroke-dasharray="6,4" stroke-width="1"/>
+  <text x="124" y="585.4" fill="#94A3B8" font-size="12" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">32 MiB</text>
+  <line x1="136" y1="510.5" x2="818" y2="510.5" stroke="#273549" stroke-dasharray="4,4" stroke-width="1"/>
+  <text x="124" y="515.0" fill="#94A3B8" font-size="12" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">128 MiB</text>
+  <line x1="136" y1="440.0" x2="818" y2="440.0" stroke="#273549" stroke-dasharray="4,4" stroke-width="1"/>
+  <text x="124" y="444.5" fill="#94A3B8" font-size="12" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">512 MiB</text>
+  <line x1="136" y1="404.8" x2="818" y2="404.8" stroke="#273549" stroke-dasharray="4,4" stroke-width="1"/>
+  <text x="124" y="409.3" fill="#94A3B8" font-size="12" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">1 GiB</text>
+  <line x1="136" y1="334.4" x2="818" y2="334.4" stroke="#273549" stroke-dasharray="4,4" stroke-width="1"/>
+  <text x="124" y="338.9" fill="#94A3B8" font-size="12" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">4 GiB</text>
+  <line x1="136" y1="264.0" x2="818" y2="264.0" stroke="#273549" stroke-dasharray="4,4" stroke-width="1"/>
+  <text x="124" y="268.5" fill="#94A3B8" font-size="12" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">16 GiB</text>
+  <line x1="136" y1="228.7" x2="818" y2="228.7" stroke="#273549" stroke-dasharray="4,4" stroke-width="1"/>
+  <text x="124" y="233.2" fill="#94A3B8" font-size="12" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">32 GiB</text>
+  <line x1="164.0" y1="198" x2="164.0" y2="640" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="164.0" y="666" fill="#CBD5E1" font-size="13.5" font-weight="700" text-anchor="middle">4k</text>
+  <line x1="335.3" y1="198" x2="335.3" y2="640" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="335.3" y="666" fill="#CBD5E1" font-size="13.5" font-weight="700" text-anchor="middle">16k</text>
+  <line x1="506.7" y1="198" x2="506.7" y2="640" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="506.7" y="666" fill="#CBD5E1" font-size="13.5" font-weight="700" text-anchor="middle">64k</text>
+  <line x1="678.0" y1="198" x2="678.0" y2="640" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="678.0" y="666" fill="#CBD5E1" font-size="13.5" font-weight="700" text-anchor="middle">128k</text>
+  <polygon points="164.0,404.8 335.3,334.4 506.7,264.0 678.0,228.7 678.0,589.2 506.7,589.2 335.3,589.2 164.0,589.2" fill="#10B981" fill-opacity="0.07"/>
+  <path d="M164.0,404.8 L335.3,334.4 L506.7,264.0 L678.0,228.7" fill="none" stroke="#F43F5E" stroke-width="3.0" stroke-dasharray="8,5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="164.0" cy="404.8" r="5.5" fill="#F43F5E" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="335.3" cy="334.4" r="5.5" fill="#F43F5E" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="506.7" cy="264.0" r="5.5" fill="#F43F5E" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="678.0" cy="228.7" r="5.5" fill="#F43F5E" stroke="#0B1120" stroke-width="1.8"/>
+  <path d="M164.0,569.6 L335.3,499.1 L506.7,428.7 L678.0,393.5" fill="none" stroke="#F59E0B" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="164.0" cy="569.6" r="5.5" fill="#F59E0B" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="335.3" cy="499.1" r="5.5" fill="#F59E0B" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="506.7" cy="428.7" r="5.5" fill="#F59E0B" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="678.0" cy="393.5" r="5.5" fill="#F59E0B" stroke="#0B1120" stroke-width="1.8"/>
+  <path d="M164.0,589.2 L335.3,589.2 L506.7,589.2 L678.0,589.2" fill="none" stroke="#10B981" stroke-width="10" stroke-opacity="0.22" stroke-linecap="round"/>
+  <path d="M164.0,589.2 L335.3,589.2 L506.7,589.2 L678.0,589.2" fill="none" stroke="#10B981" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="164.0" cy="589.2" r="5.5" fill="#10B981" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="335.3" cy="589.2" r="5.5" fill="#10B981" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="506.7" cy="589.2" r="5.5" fill="#10B981" stroke="#0B1120" stroke-width="1.8"/>
+  <circle cx="678.0" cy="589.2" r="5.5" fill="#10B981" stroke="#0B1120" stroke-width="1.8"/>
+  <text x="164.0" y="391.8" fill="#FDA4AF" font-size="12" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">1 GiB</text>
+  <text x="164.0" y="556.6" fill="#FCD34D" font-size="12" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">40 MiB</text>
+  <text x="164.0" y="611.2" fill="#34D399" font-size="12" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">27.19 MiB</text>
+  <text x="335.3" y="321.4" fill="#FDA4AF" font-size="12" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">4 GiB</text>
+  <text x="335.3" y="486.1" fill="#FCD34D" font-size="12" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">160 MiB</text>
+  <text x="335.3" y="611.2" fill="#34D399" font-size="12" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">27.19 MiB</text>
+  <text x="506.7" y="251.0" fill="#FDA4AF" font-size="12" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">16 GiB</text>
+  <text x="506.7" y="415.7" fill="#FCD34D" font-size="12" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">640 MiB</text>
+  <text x="506.7" y="611.2" fill="#34D399" font-size="12" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">27.19 MiB</text>
+  <text x="678.0" y="215.7" fill="#FDA4AF" font-size="12" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">32 GiB</text>
+  <text x="668.0" y="380.5" fill="#FCD34D" font-size="12" font-weight="700" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">1.25 GiB</text>
+  <text x="678.0" y="611.2" fill="#34D399" font-size="12" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">27.19 MiB</text>
+  <line x1="708.0" y1="397.5" x2="708.0" y2="585.2" stroke="#F59E0B" stroke-width="1.8"/>
+  <line x1="703.0" y1="397.5" x2="713.0" y2="397.5" stroke="#F59E0B" stroke-width="1.8"/>
+  <line x1="703.0" y1="585.2" x2="713.0" y2="585.2" stroke="#F59E0B" stroke-width="1.8"/>
+  <rect x="718.0" y="467.3" width="114" height="48" rx="7" fill="#1E293B" stroke="#F59E0B" stroke-width="1.2"/>
+  <text x="775.0" y="487.3" fill="#FCD34D" font-size="14.5" font-weight="800" text-anchor="middle">47.07×</text>
+  <text x="775.0" y="505.3" fill="#94A3B8" font-size="10.5" text-anchor="middle">vs Hybrid FP8</text>
+  <line x1="694.0" y1="232.7" x2="694.0" y2="585.2" stroke="#10B981" stroke-width="2.2"/>
+  <line x1="689.0" y1="232.7" x2="699.0" y2="232.7" stroke="#10B981" stroke-width="2.2"/>
+  <rect x="718.0" y="282.1" width="124" height="58" rx="7" fill="#064E3B" stroke="#10B981" stroke-width="1.4"/>
+  <text x="780.0" y="304.1" fill="#34D399" font-size="15.5" font-weight="800" text-anchor="middle">1,205×</text>
+  <text x="780.0" y="321.1" fill="#CBD5E1" font-size="10.2" text-anchor="middle">vs 35B BF16 KV</text>
+  <text x="780.0" y="334.1" fill="#94A3B8" font-size="9.5" text-anchor="middle">(1,024× vs 32 MiB cap)</text>
+  <text x="421.0" y="692" fill="#94A3B8" font-size="12.5" text-anchor="middle">Context Length L (tokens, log2 spacing)</text>
+  <rect x="68" y="720" width="768" height="34" rx="7" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+  <line x1="86" y1="737" x2="112" y2="737" stroke="#F43F5E" stroke-width="3" stroke-dasharray="6,4"/>
+  <text x="120" y="741" fill="#CBD5E1" font-size="12">Ref 35B GQA-8 BF16 KV</text>
+  <line x1="318" y1="737" x2="344" y2="737" stroke="#F59E0B" stroke-width="3"/>
+  <text x="352" y="741" fill="#CBD5E1" font-size="12">Hybrid 10-GQA FP8 KV</text>
+  <line x1="548" y1="737" x2="574" y2="737" stroke="#10B981" stroke-width="4"/>
+  <text x="582" y="741" fill="#34D399" font-size="12.5" font-weight="700">Hybrid CLS-v2 O(1) Register</text>
+  <rect x="884" y="112" width="672" height="316" rx="12" fill="#111827" stroke="#334155" stroke-width="1.2"/>
+  <text x="908" y="144" fill="#F8FAFC" font-size="17" font-weight="800">B. Live 48 GB L40S Peak CUDA VRAM (Flatline)</text>
+  <text x="908" y="164" fill="#94A3B8" font-size="12.5">Measured torch.cuda.max_memory_allocated() · Total spread across 4k–128k: 2.56 MiB</text>
+  <line x1="960" y1="380.0" x2="1522" y2="380.0" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="950" y="384.0" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">0 GiB</text>
+  <line x1="960" y1="335.2" x2="1522" y2="335.2" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="950" y="339.2" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">12 GiB</text>
+  <line x1="960" y1="290.5" x2="1522" y2="290.5" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="950" y="294.5" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">24 GiB</text>
+  <line x1="960" y1="245.7" x2="1522" y2="245.7" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="950" y="249.7" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">36 GiB</text>
+  <line x1="960" y1="200.9" x2="1522" y2="200.9" stroke="#F43F5E" stroke-dasharray="6,4" stroke-width="1.5"/>
+  <text x="950" y="204.9" fill="#F43F5E" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">48 GiB</text>
+  <text x="1518" y="194.9" fill="#FDA4AF" font-size="11" font-weight="700" text-anchor="end">48 GiB L40S HBM Ceiling (~12.5 GiB Free Headroom)</text>
+  <rect x="990.9" y="247.4" width="78.7" height="132.6" rx="5" fill="#10B981" fill-opacity="0.82" stroke="#34D399" stroke-width="1"/>
+  <text x="1030.2" y="240.4" fill="#34D399" font-size="12" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">35.53 GiB</text>
+  <text x="1030.2" y="400.0" fill="#CBD5E1" font-size="12.5" font-weight="700" text-anchor="middle">4k</text>
+  <rect x="1131.4" y="247.4" width="78.7" height="132.6" rx="5" fill="#10B981" fill-opacity="0.82" stroke="#34D399" stroke-width="1"/>
+  <text x="1170.8" y="240.4" fill="#34D399" font-size="12" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">35.53 GiB</text>
+  <text x="1170.8" y="400.0" fill="#CBD5E1" font-size="12.5" font-weight="700" text-anchor="middle">16k</text>
+  <rect x="1271.9" y="247.4" width="78.7" height="132.6" rx="5" fill="#10B981" fill-opacity="0.82" stroke="#34D399" stroke-width="1"/>
+  <text x="1311.2" y="240.4" fill="#34D399" font-size="12" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">35.53 GiB</text>
+  <text x="1311.2" y="400.0" fill="#CBD5E1" font-size="12.5" font-weight="700" text-anchor="middle">64k</text>
+  <rect x="1412.4" y="247.4" width="78.7" height="132.6" rx="5" fill="#10B981" fill-opacity="0.82" stroke="#34D399" stroke-width="1"/>
+  <text x="1451.8" y="240.4" fill="#34D399" font-size="12" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">35.53 GiB</text>
+  <text x="1451.8" y="400.0" fill="#CBD5E1" font-size="12.5" font-weight="700" text-anchor="middle">128k</text>
+  <rect x="884" y="452" width="672" height="316" rx="12" fill="#111827" stroke="#334155" stroke-width="1.2"/>
+  <text x="908" y="484" fill="#F8FAFC" font-size="17" font-weight="800">C. Warm Query Latency p50 vs. 300 ms SLA</text>
+  <text x="908" y="504" fill="#94A3B8" font-size="12.5">Once-per-session Hippocampus KV cache (1 call/session) · Overall p50 = 176.23 ms</text>
+  <line x1="960" y1="720.0" x2="1522" y2="720.0" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="950" y="724.0" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">0 ms</text>
+  <line x1="960" y1="662.9" x2="1522" y2="662.9" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="950" y="666.9" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">100 ms</text>
+  <line x1="960" y1="605.9" x2="1522" y2="605.9" stroke="#273549" stroke-dasharray="3,4" stroke-width="1"/>
+  <text x="950" y="609.9" fill="#94A3B8" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">200 ms</text>
+  <line x1="960" y1="548.8" x2="1522" y2="548.8" stroke="#F59E0B" stroke-dasharray="6,4" stroke-width="1.6"/>
+  <text x="950" y="552.8" fill="#F59E0B" font-size="11.5" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="end">300 ms</text>
+  <text x="1518" y="542.8" fill="#FCD34D" font-size="11" font-weight="700" text-anchor="end">300 ms Production SLA Target (1.7× headroom)</text>
+  <rect x="999.3" y="619.6" width="61.8" height="100.4" rx="5" fill="#38BDF8" fill-opacity="0.30" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="1030.2" y="608.6" fill="#38BDF8" font-size="12.5" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">175.9 ms</text>
+  <text x="1030.2" y="740.0" fill="#CBD5E1" font-size="12.5" font-weight="700" text-anchor="middle">4k</text>
+  <rect x="1139.8" y="618.9" width="61.8" height="101.1" rx="5" fill="#38BDF8" fill-opacity="0.30" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="1170.8" y="607.9" fill="#38BDF8" font-size="12.5" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">177.1 ms</text>
+  <text x="1170.8" y="740.0" fill="#CBD5E1" font-size="12.5" font-weight="700" text-anchor="middle">16k</text>
+  <rect x="1280.3" y="620.6" width="61.8" height="99.4" rx="5" fill="#38BDF8" fill-opacity="0.30" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="1311.2" y="609.6" fill="#38BDF8" font-size="12.5" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">174.1 ms</text>
+  <text x="1311.2" y="740.0" fill="#CBD5E1" font-size="12.5" font-weight="700" text-anchor="middle">64k</text>
+  <rect x="1420.8" y="619.3" width="61.8" height="100.7" rx="5" fill="#38BDF8" fill-opacity="0.30" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="1451.8" y="608.3" fill="#38BDF8" font-size="12.5" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" text-anchor="middle">176.5 ms</text>
+  <text x="1451.8" y="740.0" fill="#CBD5E1" font-size="12.5" font-weight="700" text-anchor="middle">128k</text>
+  <path d="M1030.2,619.6 L1170.8,618.9 L1311.2,620.6 L1451.8,619.3" fill="none" stroke="#38BDF8" stroke-width="3"/>
+  <circle cx="1030.2" cy="619.6" r="5" fill="#38BDF8" stroke="#0B1120" stroke-width="1.6"/>
+  <circle cx="1170.8" cy="618.9" r="5" fill="#38BDF8" stroke="#0B1120" stroke-width="1.6"/>
+  <circle cx="1311.2" cy="620.6" r="5" fill="#38BDF8" stroke="#0B1120" stroke-width="1.6"/>
+  <circle cx="1451.8" cy="619.3" r="5" fill="#38BDF8" stroke="#0B1120" stroke-width="1.6"/>
+  <rect x="44.0" y="790" width="366.0" height="74" rx="10" fill="#111827" stroke="#10B981" stroke-width="1.3"/>
+  <text x="62.0" y="822" fill="#10B981" font-size="21" font-weight="800">27.19 MiB</text>
+  <text x="62.0" y="846" fill="#94A3B8" font-size="12">Exact Flat Register (4k–128k)</text>
+  <rect x="426.0" y="790" width="366.0" height="74" rx="10" fill="#111827" stroke="#10B981" stroke-width="1.3"/>
+  <text x="444.0" y="822" fill="#10B981" font-size="21" font-weight="800">35.53 GiB ±2.5 MiB</text>
+  <text x="444.0" y="846" fill="#94A3B8" font-size="12">Peak 48 GB L40S VRAM</text>
+  <rect x="808.0" y="790" width="366.0" height="74" rx="10" fill="#111827" stroke="#38BDF8" stroke-width="1.3"/>
+  <text x="826.0" y="822" fill="#38BDF8" font-size="21" font-weight="800">176.2 ms p50</text>
+  <text x="826.0" y="846" fill="#94A3B8" font-size="12">Flat Query Latency (&lt;300 ms)</text>
+  <rect x="1190.0" y="790" width="366.0" height="74" rx="10" fill="#111827" stroke="#A78BFA" stroke-width="1.3"/>
+  <text x="1208.0" y="822" fill="#A78BFA" font-size="21" font-weight="800">100% / 0 False Holds</text>
+  <text x="1208.0" y="846" fill="#94A3B8" font-size="12">24/24 Flips · 12/12 UUIDs · 0/200 FPR</text>
+  <text x="1556" y="886" fill="#94A3B8" font-size="11" text-anchor="end">Source: Live g6e.xlarge (48 GB NVIDIA L40S) bench_results.json · torch 2.16.0+cu132 · Hybrid CLS-v2 (MIT-NC)</text>
+</svg>

@@ -1,0 +1,12 @@
+[package]
+name = "hybrid_cls_v2_fast"
+version = "1.0.0"
+edition = "2021"
+license = "LicenseRef-MIT-NC"
+description = "Pure-std zero-dependency Rust fast kernels for Hybrid CLS-v2 (whole-symbol Bloom spill boundary, O(L) window-integral excess surprisal, and 3-regime ambient noise gate)"
+
+[lib]
+name = "hybrid_cls_v2_fast"
+path = "src/lib.rs"
+
+[dependencies]

@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Rust
+hybrid_cls_v2/rust_fast/target/
+Cargo.lock
+
+# Benchmark & local artifacts
+bench_results.json
+dry_run_results.json
+*.pt
+*.safetensors
+.DS_Store

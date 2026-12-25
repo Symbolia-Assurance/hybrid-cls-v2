@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hybrid-cls-v2"
+version = "1.0.0"
+description = "Hybrid CLS-v2 O(1) Constant-Memory KV-Cache and Fast-Weight Prefill Engine"
+readme = "README.md"
+license = { file = "LICENSE-MIT-NC" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools]
+packages = ["hybrid_cls_v2"]
+
+[tool.setuptools.package-dir]
+hybrid_cls_v2 = "."
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

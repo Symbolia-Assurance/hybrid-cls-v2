@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Hybrid CLS-v2: 4-Stage O(1) Constant-Memory KV-Cache Architecture</title>
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="emeraldGlow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#94A3B8"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#10B981"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#F43F5E"/>
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#A78BFA"/>
+    </marker>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="44" y="28" width="142" height="26" rx="13" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="115" y="45" fill="#34D399" font-size="11.5" font-weight="700" letter-spacing="0.8" text-anchor="middle">ARCHITECTURE</text>
+  <text x="200" y="49" fill="#F8FAFC" font-size="25" font-weight="800">Hybrid CLS-v2: 4-Stage O(1) Constant-Memory Architecture</text>
+  <text x="44" y="77" fill="#94A3B8" font-size="13.5">Bounded 32 MiB fixed register (27.19 MiB live on Qwen4-35B-A3B) · Linear O(L) chunked prefill · Deterministic fail-closed SPILL boundary</text>
+  <line x1="44" y1="92" x2="1556" y2="92" stroke="#334155" stroke-width="1"/>
+  <rect x="44" y="108" width="1512" height="58" rx="10" fill="#111827" stroke="#334155" stroke-width="1.2"/>
+  <text x="68" y="133" fill="#F8FAFC" font-size="15" font-weight="700">INPUT STREAM  x[1..L]</text>
+  <text x="68" y="153" fill="#94A3B8" font-size="12.5">Arbitrary repository / document stream (4k → 128k+ tokens) processed in streaming O(L) chunks (chunk_size = 1,024 tok)</text>
+  <rect x="1135.0" y="122.0" width="190.0" height="30.0" rx="15.0" fill="#1E293B" stroke="#38BDF8" stroke-width="1"/>
+  <text x="1230.0" y="141.2" fill="#38BDF8" font-size="12" font-weight="700" text-anchor="middle">O(L) Linear Prefill</text>
+  <rect x="1340.0" y="122.0" width="198.0" height="30.0" rx="15.0" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="1439.0" y="141.2" fill="#34D399" font-size="12" font-weight="700" text-anchor="middle">Fixed Budget B = 32 MiB</text>
+  <line x1="800" y1="166" x2="800" y2="194" stroke="#94A3B8" stroke-width="2.2" marker-end="url(#arrowSlate)"/>
+  <rect x="44" y="198" width="1512" height="146" rx="12" fill="#111827" stroke="#38BDF8" stroke-width="1.5"/>
+  <rect x="66.0" y="214.0" width="96.0" height="26.0" rx="13.0" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1"/>
+  <text x="114.0" y="231.0" fill="#38BDF8" font-size="11.5" font-weight="700" text-anchor="middle">STAGE 1</text>
+  <text x="176" y="232" fill="#F8FAFC" font-size="17" font-weight="800">O(L) 3-Regime Entropy Gate + Polyglot AST SiteTable + Exact BPE Alignment</text>
+  <text x="1534" y="232" fill="#94A3B8" font-size="12.5" text-anchor="end">Pure-std Rust + Python · Single streaming pass</text>
+  <rect x="66" y="252" width="466" height="78" rx="8" fill="#1E293B" stroke="#F43F5E" stroke-width="1.1"/>
+  <text x="80" y="274" fill="#F43F5E" font-size="13.5" font-weight="700">Regime 3: Sustained Noise (H &gt; 5.5 bpb)</text>
+  <text x="80" y="295" fill="#CBD5E1" font-size="12">Minified JS, SHA-256 lockfiles, random bytes</text>
+  <text x="80" y="316" fill="#94A3B8" font-size="11.5" font-weight="600">SHED IMMEDIATELY (0 bits stored) · 100% shed / 0% false shed</text>
+  <rect x="556" y="252" width="488" height="78" rx="8" fill="#1E293B" stroke="#10B981" stroke-width="1.1"/>
+  <text x="570" y="274" fill="#10B981" font-size="13.5" font-weight="700">Regime 1: Real Manifold (1.1–2.3 bpb)</text>
+  <text x="570" y="295" fill="#CBD5E1" font-size="12">Structured code &amp; prose (4.0% predictive MI @ 32 KiB)</text>
+  <text x="570" y="316" fill="#94A3B8" font-size="11.5" font-weight="600">Route to Neocortex Fast Weights (&gt;= 90% of B)</text>
+  <rect x="1068" y="252" width="466" height="78" rx="8" fill="#1E293B" stroke="#38BDF8" stroke-width="1.1"/>
+  <text x="1082" y="274" fill="#38BDF8" font-size="13.5" font-weight="700">Regime 2: Salient Anchors &amp; Logic Sites</text>
+  <text x="1082" y="295" fill="#CBD5E1" font-size="12">Window-integral high-entropy spans (UUIDs/keys) + AST predicates</text>
+  <text x="1082" y="316" fill="#94A3B8" font-size="11.5" font-weight="600">Route to Hippocampus Episodic Buffer (&lt;= 10% of B)</text>
+  <line x1="194" y1="344" x2="194" y2="386" stroke="#F43F5E" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrowRose)"/>
+  <rect x="44" y="392" width="302" height="260" rx="12" fill="#111827" stroke="#F43F5E" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <rect x="64.0" y="412.0" width="134.0" height="26.0" rx="13.0" fill="#881337" stroke="#F43F5E" stroke-width="1"/>
+  <text x="131.0" y="428.9" fill="#FDA4AF" font-size="11" font-weight="700" text-anchor="middle">NOISE BARRIER</text>
+  <text x="64" y="464" fill="#F8FAFC" font-size="16" font-weight="800">Zero Weight Corruption</text>
+  <text x="64" y="490" fill="#CBD5E1" font-size="12.2">Without Stage-1 shedding, pure fast</text>
+  <text x="64" y="510" fill="#CBD5E1" font-size="12.2">weights blow up on random noise:</text>
+  <text x="64" y="542" fill="#FDA4AF" font-size="12.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">D1 Online TTT: KL = 3.680</text>
+  <text x="64" y="566" fill="#FCD34D" font-size="12.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">E  Hypernet:   KL = 1.934</text>
+  <text x="64" y="590" fill="#34D399" font-size="12.8" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace" font-weight="700">Hybrid CLS-v2: 0.0% drift</text>
+  <text x="64" y="624" fill="#94A3B8" font-size="11.5">min(zlib_bpb, H0) eliminates header</text>
+  <text x="64" y="641" fill="#94A3B8" font-size="11.5">inflation on short/clean code blocks.</text>
+  <line x1="680" y1="344" x2="680" y2="386" stroke="#10B981" stroke-width="2.5" marker-end="url(#arrowEmerald)"/>
+  <rect x="368" y="392" width="620" height="260" rx="12" fill="#111827" stroke="#10B981" stroke-width="1.8"/>
+  <rect x="390.0" y="412.0" width="96.0" height="26.0" rx="13.0" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="438.0" y="429.0" fill="#34D399" font-size="11.5" font-weight="700" text-anchor="middle">STAGE 2</text>
+  <text x="498" y="430" fill="#F8FAFC" font-size="17" font-weight="800">Neocortex Fast Weights (Delta W)</text>
+  <rect x="834.0" y="412.0" width="134.0" height="26.0" rx="13.0" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
+  <text x="901.0" y="428.9" fill="#34D399" font-size="11" font-weight="700" text-anchor="middle">&gt;= 90% of Budget</text>
+  <circle cx="398" cy="464" r="3.5" fill="#10B981"/>
+  <text x="412" y="468" fill="#34D399" font-size="12.5" font-weight="700">Physical Footprint:</text>
+  <text x="542" y="468" fill="#CBD5E1" font-size="12.2">27.19 MiB (28,509,200 B) INT8/FP8 adapters — flat 4k–128k</text>
+  <circle cx="398" cy="499" r="3.5" fill="#10B981"/>
+  <text x="412" y="503" fill="#34D399" font-size="12.5" font-weight="700">Hybrid Targets:</text>
+  <text x="542" y="503" fill="#CBD5E1" font-size="12.2">7/7 attn + linear-attn projections (130 Qwen4-35B modules)</text>
+  <circle cx="398" cy="534" r="3.5" fill="#10B981"/>
+  <text x="412" y="538" fill="#34D399" font-size="12.5" font-weight="700">MoE Router Safety:</text>
+  <text x="542" y="538" fill="#CBD5E1" font-size="12.2">40/40 MoE routers locked in FP32 (0 non-FP32 in BF16)</text>
+  <circle cx="398" cy="569" r="3.5" fill="#10B981"/>
+  <text x="412" y="573" fill="#34D399" font-size="12.5" font-weight="700">Deep Logic Flips:</text>
+  <text x="542" y="573" fill="#CBD5E1" font-size="12.2">1-step chunked Online-TTT imprints branch polarity (&gt; vs &gt;=)</text>
+  <circle cx="398" cy="604" r="3.5" fill="#10B981"/>
+  <text x="412" y="608" fill="#34D399" font-size="12.5" font-weight="700">Zero Runtime KV:</text>
+  <text x="542" y="608" fill="#CBD5E1" font-size="12.2">Folded into forward projections — zero O(L) KV on decode</text>
+  <line x1="1282" y1="344" x2="1282" y2="386" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#arrowCyan)"/>
+  <rect x="1010" y="392" width="546" height="260" rx="12" fill="#111827" stroke="#38BDF8" stroke-width="1.8"/>
+  <rect x="1032.0" y="412.0" width="96.0" height="26.0" rx="13.0" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1"/>
+  <text x="1080.0" y="429.0" fill="#38BDF8" font-size="11.5" font-weight="700" text-anchor="middle">STAGE 3</text>
+  <text x="1140" y="430" fill="#F8FAFC" font-size="17" font-weight="800">Hippocampus Episodic Store</text>
+  <rect x="1402.0" y="412.0" width="134.0" height="26.0" rx="13.0" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1"/>
+  <text x="1469.0" y="428.9" fill="#38BDF8" font-size="11" font-weight="700" text-anchor="middle">&lt;= 10% of Budget</text>
+  <circle cx="1040" cy="464" r="3.5" fill="#38BDF8"/>
+  <text x="1054" y="468" fill="#38BDF8" font-size="12.5" font-weight="700">Live Footprint:</text>
+  <text x="1180" y="468" fill="#CBD5E1" font-size="12.2">6.14 KiB (6,292 B = 0.0188% of 32 MiB cap)</text>
+  <circle cx="1040" cy="499" r="3.5" fill="#38BDF8"/>
+  <text x="1054" y="503" fill="#38BDF8" font-size="12.5" font-weight="700">Span Selection:</text>
+  <text x="1180" y="503" fill="#CBD5E1" font-size="12.2">Sliding-window excess-entropy + AST SiteRecords</text>
+  <circle cx="1040" cy="534" r="3.5" fill="#38BDF8"/>
+  <text x="1054" y="538" fill="#38BDF8" font-size="12.5" font-weight="700">Zero Replay Tax:</text>
+  <text x="1180" y="538" fill="#CBD5E1" font-size="12.2">Once-per-session materialize_session() INT4/FP8 KV</text>
+  <circle cx="1040" cy="569" r="3.5" fill="#38BDF8"/>
+  <text x="1054" y="573" fill="#38BDF8" font-size="12.5" font-weight="700">Warm Latency:</text>
+  <text x="1180" y="573" fill="#CBD5E1" font-size="12.2">174.1–177.1 ms p50 across 4k–128k (&lt; 300 ms SLA)</text>
+  <circle cx="1040" cy="604" r="3.5" fill="#38BDF8"/>
+  <text x="1054" y="608" fill="#38BDF8" font-size="12.5" font-weight="700">Exact Recall:</text>
+  <text x="1180" y="608" fill="#CBD5E1" font-size="12.2">100% deep 1-char flips (24/24) &amp; UUIDs (12/12)</text>
+  <line x1="680" y1="652" x2="680" y2="694" stroke="#10B981" stroke-width="2.2" marker-end="url(#arrowEmerald)"/>
+  <line x1="1282" y1="652" x2="1282" y2="694" stroke="#A78BFA" stroke-width="2.2" marker-end="url(#arrowViolet)"/>
+  <text x="1296" y="678" fill="#A78BFA" font-size="11.5" font-weight="600">evicted whole symbols</text>
+  <rect x="44" y="700" width="1512" height="164" rx="12" fill="#111827" stroke="#A78BFA" stroke-width="1.8"/>
+  <rect x="66.0" y="718.0" width="96.0" height="26.0" rx="13.0" fill="#4C1D95" stroke="#A78BFA" stroke-width="1"/>
+  <text x="114.0" y="735.0" fill="#DDD6FE" font-size="11.5" font-weight="700" text-anchor="middle">STAGE 4</text>
+  <text x="176" y="736" fill="#F8FAFC" font-size="17" font-weight="800">128 B Whole-Symbol Bloom SPILL Fail-Closed Boundary (Zero Silent Hallucination Past Shannon Cliff L*)</text>
+  <text x="66" y="766" fill="#CBD5E1" font-size="13">Hashes whole evicted identifiers/constants (1,024 bits, NEVER overlapping n-grams -> 0.00% decoy FPR on 200 unseen symbols at 128k) + 50% fill BLOOM_SATURATED fuse.</text>
+  <rect x="66" y="784" width="466" height="62" rx="8" fill="#064E3B" fill-opacity="0.45" stroke="#10B981" stroke-width="1.2"/>
+  <text x="80" y="809" fill="#10B981" font-size="13" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">WITHIN_CAPACITY</text>
+  <text x="80" y="831" fill="#CBD5E1" font-size="12">Serve directly from 27.19 MiB O(1) register (176.2 ms p50)</text>
+  <rect x="556" y="784" width="466" height="62" rx="8" fill="#78350F" fill-opacity="0.45" stroke="#F59E0B" stroke-width="1.2"/>
+  <text x="570" y="809" fill="#F59E0B" font-size="13" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">NOISE_SHED</text>
+  <text x="570" y="831" fill="#CBD5E1" font-size="12">High-entropy noise dropped cleanly; Neocortex uncorrupted</text>
+  <rect x="1046" y="784" width="488" height="62" rx="8" fill="#4C1D95" fill-opacity="0.45" stroke="#A78BFA" stroke-width="1.2"/>
+  <text x="1060" y="809" fill="#A78BFA" font-size="13" font-weight="800" font-family="'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace">CAPACITY_EXCEEDED -&gt; EXACT O(L) ESCALATION</text>
+  <text x="1060" y="831" fill="#CBD5E1" font-size="12">Overload / Bloom hit escalates to O(L) ground truth (FALSE_HOLDS == 0)</text>
+  <text x="1556" y="886" fill="#94A3B8" font-size="11" text-anchor="end">Hybrid CLS-v2 (MIT-NC) · Live 48 GB NVIDIA L40S Qwen4-35B-A3B Qualified (6/6 Gates PASS)</text>
+</svg>
