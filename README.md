@@ -1,12 +1,12 @@
 # Hybrid CLS-v2: $O(1)$ Constant-Memory KV-Cache & Fast-Weight Prefill
 
 [![License: MIT-NC](https://img.shields.io/badge/License-MIT--NC-blue.svg)](LICENSE)
-[![Paper: PDF](https://img.shields.io/badge/Paper-PDF-red.svg)](paper/paper.pdf)
+[![Paper: PDF](https://img.shields.io/badge/Paper-PDF-red.svg)](paper.pdf)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![PyTorch 2.2+](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](pyproject.toml)
 [![Rust: Pure std, forbid(unsafe_code)](https://img.shields.io/badge/Rust-pure--std%20%7C%20forbid(unsafe)-DEA584.svg)](hybrid_cls_v2/rust_fast/Cargo.toml)
 
-> **Implementation Paper:** [Compiled PDF (`paper/paper.pdf`)](paper/paper.pdf) · [Markdown (`paper/PAPER.md`)](paper/PAPER.md) · [LaTeX Source (`paper/paper.tex`)](paper/paper.tex) · [High-Res Figures (`assets/`)](assets/)
+> **Implementation Paper:** [Compiled PDF (`paper.pdf`)](paper.pdf) · [Markdown (`paper/PAPER.md`)](paper/PAPER.md) · [LaTeX Source (`paper/paper.tex`)](paper/paper.tex) · [High-Res Figures (`assets/`)](assets/)
 
 **Constant `27.19 MiB` serving state from `4k` to `128k` tokens on a live 35B model (`Qwen4-35B-A3B`) on a single 48 GB NVIDIA L40S GPU — `35.53 GiB ± 2.5 MiB` flat VRAM, `176.2 ms` p50 query latency, `100%` deep 1-char logic-flip & buried UUID recall, `100%` noise shedding, `0.00%` Bloom decoy FPR, and `FALSE_HOLDS == 0`.**
 
