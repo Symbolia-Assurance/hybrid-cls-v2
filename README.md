@@ -45,21 +45,7 @@ Module names follow McClelland et al.'s (1995) *Complementary Learning Systems* 
 
 All runs use `max_new_tokens=24`, `enable_thinking=False`, `budget_bytes=32 MiB`, `fla 0.5.1` (without compiled `causal_conv1d`/`flash_attn`), and commit full raw JSON receipts under `benchmarks/results/`.
 
-### 1. Real Non-Synthetic Codebase Ablation + General Capability Retention (`Suite F`)
-Real `hybrid_cls_v2/*.py` source prefix (`16,384` & `32,768` tokens) predicting a strictly held-out `512`-token `engine.py` continuation ([`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neocortex_ablation_results.json)):
-
-| Configuration (`16k` / `32k` Prefix) | Cold / Active State | Steady VRAM (`16k` / `32k`) | Mean NLL (`16k` / `32k`) | Perplexity (`16k` / `32k`) | NLL Recovery (`16k` / `32k`) |
-|---|---:|---:|---:|---:|---:|
-| `zero_context` (`0 B`) | `0` / `0` | `20.625` / `20.625 GiB` | `1.1398` / `1.1398` | `3.126` / `3.126` | `0.00%` / `0.00%` |
-| **`neocortex_only`** (`ttt=1`, **`0` cached tokens**) | `27.19` / `54.38 MiB` | `20.678` / `20.678 GiB` | **`1.0375` / `1.0335`** | **`2.822` / `2.811`** | **`10.59%` / `11.05%`** |
-| `hippocampus_only` (`ttt=0`, `1,264–1,373` tok) | `27.19` / `141.7–143.9 MiB` | `20.763` / `20.766 GiB` | `0.5733` / `0.5953` | `1.774` / `1.814` | `58.65%` / `56.57%` |
-| **`hybrid_cls_v2`** (`ttt=1` + cached tokens) | `27.19` / `141.7–143.9 MiB` | **`20.763` / `20.766 GiB`** | **`0.5686` / `0.5758`** | **`1.766` / `1.779`** | **`59.14%` / `58.59%`** |
-| `full_kv` ($O(L)$ native Qwen4 KV) | `391.9` / `721.9 MiB` | `21.008` / `21.330 GiB` | `0.1739` / `0.1773` | `1.190` / `1.194` | `100.00%` / `100.00%` |
-
-- **Honest attribution:** Selected tokens carry the larger share (`56.6%–58.7%`), while the `27 MB` LoRA alone (with **0 cached tokens**) drops NLL `-0.102` to `-0.106` nats (`10.6%–11.1%` standalone recovery) and adds `-0.0047 → -0.0194` nats on top of selected tokens (`4.1×` growth from `16k` to `32k`).
-- **No catastrophic forgetting:** With the `16k`- and `32k`-adapted LoRA active, accuracy on 5 unrelated prompts (math, geography, chemistry, logic, CS) stayed **`5/5 (100%)`** vs. `5/5` base (`0.0086` / `0.0097` nats KL drift).
-
-### 2. Pure Neural Mode — Zero Regexes, Zero AST (`salience_mode="intrinsic"`)
+### 1. Pure Neural Mode — Zero Regexes, Zero AST (`salience_mode="intrinsic"`)
 Plugins are runtime-blocked (`_forbid_plugins`). Receipt: [`l40s_pure_intrinsic_results.json`](benchmarks/results/l40s_pure_intrinsic_results.json).
 
 | Task (Zero Regexes) | Context `L` | Full KV Size | CLS-v2 Match | Full KV Match | Zero-Ctx Match | Next-Token KL | Notes |
@@ -68,7 +54,7 @@ Plugins are runtime-blocked (`_forbid_plugins`). Receipt: [`l40s_pure_intrinsic_
 | **French + SQL (Orig. & Flipped)** | `16,384` | `410.9 MB` | **`6/6 (100%)`** | `6/6 (100%)` | `66.7%` orig / **`0%` flipped** | `0.00492` | `2/2` polarity flips (`No→Yes`, `DENY→ALLOW`), `0` escalations |
 | **RULER 3-Hop + MK-NIAH** | `4k → 64k` | `151–1,449 MB` | **`4/4` 3-Hop** · `9/16` raw / **`16/16` E2E** | `16/16 (100%)` | `0/16 (0%)` | `0.006–0.017` *(retained)* | `7/7` evictions caught fail-closed (`0` hallucinations) |
 
-### 3. Hybrid Mode — Intrinsic Core + Optional Parsers (`salience_mode="hybrid"`)
+### 2. Hybrid Mode — Intrinsic Core + Optional Parsers (`salience_mode="hybrid"`)
 Receipts: [`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neocortex_ablation_results.json) (`Suite A`), [`l40s_generative_parity_results.json`](benchmarks/results/l40s_generative_parity_results.json) (`Suites B–D`), and [`l40s_low_vram_v061_results.json`](benchmarks/results/l40s_low_vram_v061_results.json) (`24 GB GPU mode`).
 
 | Task (Hybrid Mode) | Context `L` | Full KV Size | CLS-v2 Match | Full KV Match | Zero-Ctx Match | Next-Token KL | Notes |
@@ -81,7 +67,7 @@ Receipts: [`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neoco
 
 ![Live 48 GB L40S 35B Generative Parity and Online-TTT Trust-Region Law](docs/figures/fig5_l40s_35b_generative_parity.svg)
 
-### 4. `4k → 128k` Structural Scaling (`l40s_qwen4_35b_results.json`)
+### 3. `4k → 128k` Structural Scaling (`l40s_qwen4_35b_results.json`)
 
 | Context `L` | Cold State | Model FP8 KV | Ref 35B BF16 KV | Prefill (1-step TTT) | Warm Single-Step p50 | 1-Char Flip Recall | Buried UUID Recall | Spill |
 |---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -93,6 +79,22 @@ Receipts: [`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neoco
 - Also verified on `4k → 128k`: `100%` random-noise shedding (`0%` false shedding on clean code), `0/200` Bloom decoy false positives, and `15/15` overload evictions caught fail-closed.
 
 ![O(1) Register and Flat VRAM Scaling](docs/figures/fig2_vram_and_register_o1_scaling.svg)
+
+### 4. Dense Verbatim Code Continuation Ablation & Capability Retention (`Suite F`)
+Unlike targeted Q&A above (which hits `100%` / KL `~0.01` when key facts fit in capacity), this stress test scores open-ended verbatim next-token prediction over every comment, identifier, and formatting token of a held-out `512`-token file continuation after discarding `~96%` of the preceding `32k` codebase.
+
+Real `hybrid_cls_v2/*.py` source prefix (`16,384` & `32,768` tokens) predicting a strictly held-out `512`-token `engine.py` continuation ([`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neocortex_ablation_results.json)):
+
+| Configuration (`16k` / `32k` Prefix) | Cold / Active State | Steady VRAM (`16k` / `32k`) | Mean NLL (`16k` / `32k`) | Perplexity (`16k` / `32k`) | NLL Recovery (`16k` / `32k`) |
+|---|---:|---:|---:|---:|---:|
+| `zero_context` (`0 B`) | `0` / `0` | `20.625` / `20.625 GiB` | `1.1398` / `1.1398` | `3.126` / `3.126` | `0.00%` / `0.00%` |
+| **`neocortex_only`** (`ttt=1`, **`0` cached tokens**) | `27.19` / `54.38 MiB` | `20.678` / `20.678 GiB` | **`1.0375` / `1.0335`** | **`2.822` / `2.811`** | **`10.59%` / `11.05%`** |
+| `hippocampus_only` (`ttt=0`, `1,264–1,373` tok) | `27.19` / `141.7–143.9 MiB` | `20.763` / `20.766 GiB` | `0.5733` / `0.5953` | `1.774` / `1.814` | `58.65%` / `56.57%` |
+| **`hybrid_cls_v2`** (`ttt=1` + cached tokens) | `27.19` / `141.7–143.9 MiB` | **`20.763` / `20.766 GiB`** | **`0.5686` / `0.5758`** | **`1.766` / `1.779`** | **`59.14%` / `58.59%`** |
+| `full_kv` ($O(L)$ native Qwen4 KV) | `391.9` / `721.9 MiB` | `21.008` / `21.330 GiB` | `0.1739` / `0.1773` | `1.190` / `1.194` | `100.00%` / `100.00%` |
+
+- **Honest attribution:** Selected tokens carry the larger share (`56.6%–58.7%`), while the `27 MB` LoRA alone (with **0 cached tokens**) drops NLL `-0.102` to `-0.106` nats (`10.6%–11.1%` standalone recovery) and adds `-0.0047 → -0.0194` nats on top of selected tokens (`4.1×` growth from `16k` to `32k`).
+- **No catastrophic forgetting:** With the `16k`- and `32k`-adapted LoRA active, accuracy on 5 unrelated prompts (math, geography, chemistry, logic, CS) stayed **`5/5 (100%)`** vs. `5/5` base (`0.0086` / `0.0097` nats KL drift).
 
 ---
 
