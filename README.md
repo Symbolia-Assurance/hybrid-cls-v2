@@ -1,210 +1,166 @@
-# Hybrid CLS-v2: Fixed-Size Context Memory for Long-Context LLMs
+# HKV-CUDA-L4 + Hybrid CLS-v2 (`v1.0.0`): Constant-VRAM Linux `O_DIRECT` NVMe L4 KV-Cache Engine
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
-[![Paper: PDF](https://img.shields.io/badge/Paper-PDF-red.svg)](paper.pdf)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![PyTorch 2.2+](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](pyproject.toml)
-[![Rust: Pure std, forbid(unsafe_code)](https://img.shields.io/badge/Rust-pure--std%20%7C%20forbid(unsafe)-DEA584.svg)](hybrid_cls_v2/rust_fast/Cargo.toml)
+[![Triton 3.x](https://img.shields.io/badge/Triton-3.x%20Fused%20Dequant-76B900.svg)](hkv_cuda_l4/triton_dequant.py)
 
-> **Paper & Figures:** [PDF (`paper.pdf`)](paper.pdf) · [Markdown (`paper/PAPER.md`)](paper/PAPER.md) · [LaTeX (`paper/paper.tex`)](paper/paper.tex) · [Figures (`assets/`)](assets/)
-
-`hybrid_cls_v2` is a standalone PyTorch (+ optional pure-`std` Rust) library that compresses long LLM contexts into a **fixed-size `27.19 MiB` cold state (`~142 MiB` active on GPU)** instead of keeping a growing $O(L)$ KV cache.
-
-It targets real-world contexts with sparse important facts (codebases, contracts, logs, docs, multi-session agents) and returns an explicit **overflow signal** whenever dense recall exceeds capacity.
+> **v1.0.0 Architecture Evolution & MIT Re-License:** Beginning with `v1.0.0`, this repository is licensed under the **MIT License** and introduces **`hkv_cuda_l4`** — a CUDA/PyTorch + Linux `O_DIRECT` NVMe L4 sparse-attention KV engine built on the NVMe L4 paging architecture pioneered by Ash Hart's MIT-licensed [HorizonKV (HKV)](https://github.com/ashhart/HKV), combined with Symbolia's file-aligned `O(|diff|)` `update_diff()` tombstoning, multi-tenant HMAC isolation, pluggable pre-prefill neurosymbolic compaction, and complete GPU/RAM/NVMe memory accounting. The original `v0.6.x` LoRA + salience library (`hybrid_cls_v2/`) remains preserved for backwards compatibility.
 
 ---
 
-## How It Works
+## Why `v1.0.0` (`hkv_cuda_l4`)
 
-Module names follow McClelland et al.'s (1995) *Complementary Learning Systems* terminology (`neocortex.py` / `hippocampus.py`), but the actual implementation is four simple components:
+Earlier `v0.x` releases compressed long contexts into a fixed `27 MiB` online-TTT LoRA + `1,536`-token salience cache — strong for sparse targeted Q&A, but lossy on dense unbounded generation (`~59%` NLL recovery).
 
-1. **Fixed `27.19 MiB` INT8 LoRA (`neocortex.py`):** Runs a 1-step online gradient update per chunk during `prefill()` over a frozen base model, using length-scaled LR, duplicate-chunk skipping, and a per-module Frobenius norm clamp (`||ΔW||_F <= 0.15`) so it does not overfit boilerplate or degrade general capabilities.
-2. **Small selected-token KV cache (`<= 1,536` tokens, `hippocampus.py`, `semantic_salience.py`):** Keeps high-surprisal / decision-fork spans and materializes their KV cache once per session (`~142 MiB` total active GPU state). Supports two explicit modes:
-   - **`salience_mode="intrinsic"` (zero regexes, zero AST):** Selects spans purely from the model's own next-token probability distribution (`+0.04%` extra FLOPs). Works across arbitrary languages and domains (French, German, SQL, contracts, code).
-   - **`salience_mode="hybrid"` (default):** Adds optional lightweight parsers (`SiteTableExtractor` for code, `DocumentSalienceExtractor` for structured documents) on top of the intrinsic selector.
-3. **128-byte Bloom overflow guard (`spill_boundary.py`):** Tracks evicted symbols. If a query asks about dense content that overflowed capacity, it raises an explicit `CAPACITY_EXCEEDED` flag so you can fall back to exact $O(L)$ retrieval/prefill (`0` silent false passes).
-4. **Incremental edits (`engine.update_diff()`):** Patches an existing `27.19 MiB` state when a file or document changes (`~0.80–0.89 s` at `32k`, **`16×` faster** than re-prefilling).
+`hkv_cuda_l4` solves general dense long-context serving **with zero retraining and zero backpropagation during prefill** by wrapping only the **10 `full_attention` layers** of hybrid linear/full-attention models (`Qwen4-35B-A3B-TableFree`, 30 Gated DeltaNet linear layers + 10 `QSAIndexer` sparse full-attention layers) on Linux/CUDA:
 
-![Hybrid CLS-v2 4-Stage Architecture](docs/figures/fig1_architecture_cls_v2.svg)
-
----
-
-## Memory Breakdown (Live 35B `Qwen4-35B-A3B-TableFree`, 4-bit Base, 48 GB L40S)
-
-| Memory Tier | Measured Size | Notes |
-|---|---:|---|
-| **Cold persistent state (`CLSV2Register`)** | **`27.19 MiB`** (`28,515,492 B`) | Strictly flat `4k → 128k` (`28.51 MB` INT8 LoRA + `6.29 KB` token IDs + `128 B` Bloom). What you store in RAM/SSD per session. |
-| **Active GPU session (`CLSV2Session`)** | **`141.7–143.9 MiB`** | Unpacked BF16 LoRA (`57.0 MB`) + materialized `<= 1,536`-token KV (`91.6–93.9 MB`). `~10×` smaller than Qwen4's `1.45 GB` hybrid KV at `64k`; `~220×` smaller than `32 GiB` dense 35B BF16 KV at `128k`. |
-| **Post-prefill steady VRAM (`4k → 64k`)** | **`20.766 GiB ± 0.3 MiB`** | `20.625 GiB` 4-bit 35B weights + `~144 MiB` session. Lower than Full KV steady VRAM at `16k` (`21.008 GiB`), `32k` (`21.330 GiB`), and Full KV peak at `64k` (`23.233 GiB`). `16k` query peak is `20.887 GiB` vs. Full KV `21.266 GiB`. |
-| **Transient prefill peak (full speed)** | `34.46 GiB` | Autograd activations during `1,024`-token 1-step TTT chunk (`1,740 tok/s`, `lm_head_chunk_size=128` default), freed right after `prefill()`. |
-| **Transient prefill peak (24 GB GPU mode)** | **`23.424 GiB`** | Opt-in `--ttt-micro-chunk-size 192` (`v0.6.1`): fits live **35B `64k` prefill + serving on a 24 GB GPU**, trading MoE prefill speed to `348.3 tok/s`. |
+1. **Zero-Weight-Copy Native `QSAIndexer` + Linux `O_DIRECT` 4 KiB NVMe L4 (`hkv_cuda_l4/nvme_store.py`, `qwen4_hkv_cuda.py`):**
+   - Stores 4-token `int8` K/V blocks (`L{li}.kv`, `4,096 B/block`), compressed `QSAIndexer` keys (`L{li}.idx`, `128 B/block`), and per-block scales + salience metadata (`L{li}.scl`, `64 B/block`) on local NVMe using strictly 4 KiB-aligned `O_DIRECT` bounce buffers (`0` OS page-cache drift; `/proc/self/io` `read_bytes` verified byte-for-byte).
+   - Fused **Triton `int8 → bf16`** dequantization kernel (`triton_dequant.py`) + dedicated async CUDA H2D stream (`QD=16` concurrent `os.pread`).
+   - **Flat `~109 MiB` total active GPU state** from `16k` to `133k` tokens — honestly summing **every** GPU tensor (`hot_pinned + rolling_tail + dec_working + linear_ssm`, zero hidden tensors).
+2. **File-Aligned `O(|diff|)` `update_diff()` with `-inf` Tombstone Masks (`hkv_cuda_l4/diff_manifest.py`):**
+   - Aligns each source file to a 4-token block boundary during `prefill_files()`.
+   - When files change on a new commit, `update_diff()` tombstones old block ranges via `scores.masked_fill_(invalid_blk_mask, -inf)` strictly **before** `topk`, loads only the `~61.9 MiB` linear SSM checkpoint, and prefills **only the modified files** into child-only `delta_L{li}.{kv,idx,scl}` files.
+   - Parent base files stay byte-for-byte immutable; measured **`37.7×` faster at `32k` (`443 ms`)** and **`116.1×` faster at `66k` (`345 ms`)** with **`0` tombstoned blocks selected, `100%` new-value recall, and `0%` stale-code ghosting**.
+3. **Pluggable Pre-Prefill Neurosymbolic Compaction (`hkv_cuda_l4/compactor.py`):**
+   - **Default (`compactor=None`):** 100% lossless verbatim source tokens for maximum general parity.
+   - **Opt-in (`PrePrefillCompactor` / `PythonLockfileASTCompactor`):** Deterministically compacts files (e.g., via AST / lockfile / polyglot `SiteTable` extractors) *before* prefill and NVMe storage — cutting prefill compute and NVMe footprint by `3×–10×` while preserving file-level `update_diff()` alignment and failing closed to verbatim source on any parse error.
+4. **4-Way Concurrent Multi-Tenant Isolation & HMAC-SHA256 Fail-Closed Security (`hkv_cuda_l4/router_bridge.py`):**
+   - Sealed partitions are opened strictly `O_RDONLY | O_DIRECT`; concurrent queries share immutable base file descriptors while holding private per-query `QueryDeltaCache` GPU states and `threading.local()` hook dispatch (`0` I/O errors, `0` cross-tenant bleed, `1.0000` cosine / `0.0` max diff across 4 concurrent threads).
+   - Wrong HMAC keys or truncated/tampered `.kv`/`.idx`/`.scl` segments raise `PartitionTamperError` fail-closed (`verdict="NOT_ESTABLISHED"`, `FALSE_HOLDS == 0`).
 
 ---
 
-## Live 35B Benchmarks (`Qwen4-35B-A3B-TableFree`, Single 48 GB L40S)
+## Live 48 GB NVIDIA L40S Benchmarks (`Qwen4-35B-A3B-TableFree`)
 
-All runs use `max_new_tokens=24`, `enable_thinking=False`, `budget_bytes=32 MiB`, `fla 0.5.1` (without compiled `causal_conv1d`/`flash_attn`), and commit full raw JSON receipts under `benchmarks/results/`.
+All results below are measured directly on a single **48 GB NVIDIA L40S (`g6e.2xlarge`) + real local EC2 NVMe SSD (`O_DIRECT=True`)** running `gr0010/Qwen4-35B-A3B-TableFree@da45ea60c49a` (4-bit NF4 experts via Unsloth, `transformers 5.27.1`, `Triton 3.9.0`, `fla 0.5.1`, `enable_thinking=False`).
+**Full sanitized raw JSON receipt:** [`benchmarks/results/l40s_hkv_cuda_v100_results.json`](benchmarks/results/l40s_hkv_cuda_v100_results.json).
 
-### 1. Pure Neural Mode — Zero Regexes, Zero AST (`salience_mode="intrinsic"`)
-Plugins are runtime-blocked (`_forbid_plugins`). Receipt: [`l40s_pure_intrinsic_results.json`](benchmarks/results/l40s_pure_intrinsic_results.json).
+> **Environment disclosure:** `causal_conv1d` and `flash_attn` were **not** installed on this benchmark host (linear layers ran PyTorch fallback conv1d and full-attention layers ran PyTorch SDPA). Numbers below reflect unaccelerated stock PyTorch + Triton dequant; compiled `causal_conv1d` / `flash_attn` will further improve absolute tok/s.
 
-| Task (Zero Regexes) | Context `L` | Full KV Size | CLS-v2 Match | Full KV Match | Zero-Ctx Match | Next-Token KL | Notes |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **Legal Contracts + `update_diff`** | `16k` & `32k` | `410.9 / 757.0 MB` | **`16/16 (100%)`** | `16/16 (100%)` | `0–25%` *(0% post-diff)* | `0.0067–0.0179` | `0` escalations; `update_diff` **`882.6 ms` (`16.48×`)** at `32k` |
-| **French + SQL (Orig. & Flipped)** | `16,384` | `410.9 MB` | **`6/6 (100%)`** | `6/6 (100%)` | `66.7%` orig / **`0%` flipped** | `0.00492` | `2/2` polarity flips (`No→Yes`, `DENY→ALLOW`), `0` escalations |
-| **RULER 3-Hop + MK-NIAH** | `4k → 64k` | `151–1,449 MB` | **`4/4` 3-Hop** · `9/16` raw / **`16/16` E2E** | `16/16 (100%)` | `0/16 (0%)` | `0.006–0.017` *(retained)* | `7/7` evictions caught fail-closed (`0` hallucinations) |
+### Suite 1: Stock Reference vs. `HKV-CUDA-L4` Parity (`8,300` Tokens, Native `QSAIndexer` 10/10 Layers)
 
-### 2. Hybrid Mode — Intrinsic Core + Optional Parsers (`salience_mode="hybrid"`)
-Receipts: [`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neocortex_ablation_results.json) (`Suite A`), [`l40s_generative_parity_results.json`](benchmarks/results/l40s_generative_parity_results.json) (`Suites B–D`), and [`l40s_low_vram_v061_results.json`](benchmarks/results/l40s_low_vram_v061_results.json) (`24 GB GPU mode`).
+| Metric | Stock `Qwen4-35B-A3B` ($O(L)$ KV) | `HKV-CUDA-L4` (`O_DIRECT` NVMe) | Notes |
+|---|---:|---:|---|
+| **Generated token exact match (`24` tokens)** | baseline | **`100.0%` (`24 / 24`)** | Bit-for-bit identical output (`"**MIN_TRUST_SCORE = 80**\n\n**Verdict: HOLDS**..."`) |
+| **Top-1 exact match / Top-5 overlap** | baseline | **`True` / `0.80`** | `5 / 5` (`100%`) top-1 match across Suites 1 & 3 (`8k`, `32k`, `64k`) |
+| **Full 248k-vocab logit cosine / Next-token KL** | `1.0000` / `0.0000` | **`0.9760` / `0.1009` nats** | `0.9815` (`0.0306` KL) @ `32k`, `0.9807` (`0.0278` KL) @ `64k` (see MoE note below) |
+| **Repo prefill latency (`8,300` tokens)** | `25,024 ms` | **`3,292 ms` (`7.6×` faster)** | Native `QSAIndexer` + Triton `int8` NVMe flush |
+| **Peak VRAM during run** | `24.39 GiB` | **`23.69 GiB`** | Lower peak VRAM than stock |
+| **Honest active GPU state (`hot+tail+dec+ssm`)** | grows $O(L)$ | **`109.46 MiB`** | `hot=5.00`, `tail=5.00`, `dec=37.59`, `ssm=61.88 MiB` |
 
-| Task (Hybrid Mode) | Context `L` | Full KV Size | CLS-v2 Match | Full KV Match | Zero-Ctx Match | Next-Token KL | Notes |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **RULER MK-NIAH + 3-Hop (`v0.6.0`)** | `4k → 64k` | `151–1,449 MB` | **`16/16 (100%)`** | `16/16 (100%)` | `0/16 (0%)` | `0.0107–0.0173` | **`0/16` escalations**, `0` fallbacks, flat `20.766 GiB` steady VRAM |
-| **RULER 24 GB GPU Mode (`v0.6.1`)** | `16k` & `64k` | `411 / 1,449 MB` | **`8/8 (100%)`** | `8/8 (100%)` | `0/8 (0%)` | `0.0064–0.0101` | **`23.424 GiB` peak prefill**, `0/8` escalations, `803.4 ms` `update_diff` |
-| **Overloaded Code Q&A + Logic Flips** | `16,384` | `410.9 MB` | `75%` raw / **`100%` E2E** | `8/8 (100%)` | `37.5%` | `0.6327` | `47` evicted symbols → fail-closed `O(L)` fallback (`0` silent false passes) |
-| **Legal Contracts + `update_diff`** | `16k` & `32k` | `410.9 / 757.0 MB` | **`16/16 (100%)`** | `16/16 (100%)` | `0–25%` | `0.0078–0.0164` | `0` escalations; `update_diff` **`892 ms` (`16.16×`)** at `32k` |
-| **Latency & Throughput (`Suite D`)** | `16,384` | `410.9 MB` | **`341.3 ms` p50** | `324.5 ms` p50 | — | — | `materialize 281 ms`, `prefill 1,740 tok/s`, `update_diff 870 ms (10.8×)` |
-
-![Live 48 GB L40S 35B Generative Parity and Online-TTT Trust-Region Law](docs/figures/fig5_l40s_35b_generative_parity.svg)
-
-### 3. `4k → 128k` Structural Scaling (`l40s_qwen4_35b_results.json`)
-
-| Context `L` | Cold State | Model FP8 KV | Ref 35B BF16 KV | Prefill (1-step TTT) | Warm Single-Step p50 | 1-Char Flip Recall | Buried UUID Recall | Spill |
-|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `4,096` | `27.19 MiB` | `40 MiB` | `1.00 GiB` | `121.1 s` *(cold JIT)* | `175.9 ms` | `100%` | `100%` | `WITHIN_CAPACITY` |
-| `16,384` | `27.19 MiB` | `160 MiB` | `4.00 GiB` | `11.35 s` (`1,444 tok/s`) | `177.1 ms` | `100%` | `100%` | `WITHIN_CAPACITY` |
-| `65,536` | `27.19 MiB` | `640 MiB` | `16.00 GiB` | `45.54 s` (`1,439 tok/s`) | `174.1 ms` | `100%` | `100%` | `WITHIN_CAPACITY` |
-| `131,072` | **`27.19 MiB`** | `1,280 MiB` (`47×`) | `32.00 GiB` (`1,205×`) | `88.00 s` (`1,489 tok/s`) | `176.5 ms` | `100%` | `100%` | `WITHIN_CAPACITY` |
-
-- Also verified on `4k → 128k`: `100%` random-noise shedding (`0%` false shedding on clean code), `0/200` Bloom decoy false positives, and `15/15` overload evictions caught fail-closed.
-
-![O(1) Register and Flat VRAM Scaling](docs/figures/fig2_vram_and_register_o1_scaling.svg)
-
-### 4. Dense Verbatim Code Continuation Ablation & Capability Retention (`Suite F`)
-Targeted Q&A hits `100%` (`KL ~0.01`) when key facts fit in capacity, whereas this stress test scores unbounded token-for-token continuation over every comment, identifier, and formatting detail of an unseen `512`-token file slice after discarding `~96%` of the preceding `32k` codebase. 
-
-Lower NLL recovery on unbounded generation does **not** mean the compressed memory is failing to store salient information or add value - it simply reflects that a fixed `27 MB` register is designed for salient retrieval and bounded-state recall rather than verbatim token-for-token generative parity with a full $O(L)$ KV cache on open-ended generation, and that high surprisal input tokens play a disproportionate role in conditioning model next token generation.
-
-Real `hybrid_cls_v2/*.py` source prefix (`16,384` & `32,768` tokens) predicting a strictly held-out `512`-token `engine.py` continuation ([`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neocortex_ablation_results.json)):
-
-| Configuration (`16k` / `32k` Prefix) | Cold / Active State | Steady VRAM (`16k` / `32k`) | Mean NLL (`16k` / `32k`) | Perplexity (`16k` / `32k`) | NLL Recovery (`16k` / `32k`) |
-|---|---:|---:|---:|---:|---:|
-| `zero_context` (`0 B`) | `0` / `0` | `20.625` / `20.625 GiB` | `1.1398` / `1.1398` | `3.126` / `3.126` | `0.00%` / `0.00%` |
-| **`neocortex_only`** (`ttt=1`, **`0` cached tokens**) | `27.19` / `54.38 MiB` | `20.678` / `20.678 GiB` | **`1.0375` / `1.0335`** | **`2.822` / `2.811`** | **`10.59%` / `11.05%`** |
-| `hippocampus_only` (`ttt=0`, `1,264–1,373` tok) | `27.19` / `141.7–143.9 MiB` | `20.763` / `20.766 GiB` | `0.5733` / `0.5953` | `1.774` / `1.814` | `58.65%` / `56.57%` |
-| **`hybrid_cls_v2`** (`ttt=1` + cached tokens) | `27.19` / `141.7–143.9 MiB` | **`20.763` / `20.766 GiB`** | **`0.5686` / `0.5758`** | **`1.766` / `1.779`** | **`59.14%` / `58.59%`** |
-| `full_kv` ($O(L)$ native Qwen4 KV) | `391.9` / `721.9 MiB` | `21.008` / `21.330 GiB` | `0.1739` / `0.1773` | `1.190` / `1.194` | `100.00%` / `100.00%` |
-
-- **Honest attribution:** Selected tokens carry the larger share (`56.6%–58.7%`), while the `27 MB` LoRA alone (with **0 cached tokens**) drops NLL `-0.102` to `-0.106` nats (`10.6%–11.1%` standalone recovery) and adds `-0.0047 → -0.0194` nats on top of selected tokens (`4.1×` growth from `16k` to `32k`).
-- **No catastrophic forgetting:** With the `16k`- and `32k`-adapted LoRA active, accuracy on 5 unrelated prompts (math, geography, chemistry, logic, CS) stayed **`5/5 (100%)`** vs. `5/5` base (`0.0086` / `0.0097` nats KL drift).
+*Transparency note on logit cosine:* On a 40-layer 256-expert top-8 MoE (`Qwen4-35B-A3B` in NF4), symmetric `int8` KV quantization introduces small hidden-state perturbations that flip occasional MoE expert routing boundaries across 40 layers, yielding `0.976–0.981` cosine over the full 248,320-dim logit vector (`0.028–0.101` nats KL) while maintaining **`100%` (`24/24`) bit-exact generated tokens** and **`100%` (`5/5`) exact top-1 & verification verdict parity**. On dense non-MoE models (`ToyQwen4HybridLM` CI gate), `int8` NVMe round-trip cosine is `0.999995` (`KL = 1e-6`).
 
 ---
 
-## Key Engineering Lessons (Why Naive Online-TTT Fails at 32k+)
+### Suite 2: Honest Memory Scaling & Uncached vs. Amortized Decode (`16k → 133k` Tokens)
 
-On live 35B repetitive long documents, naive fixed-LR AdamW (`lr=3e-3`) caused weight drift to grow with context length (`KL = 2.94–11.56`, `0%` accuracy boilerplate parroting, `2,132 ms` runaway decode). Adding three simple guardrails in `neocortex.py` fixed it completely:
-1. **Length-scaled LR:** `eff_lr = lr0 * min(1, 4 / n_active_chunks)`
-2. **Duplicate-chunk & low-loss skipping:** Skips repeated 8-token shingles and low-NLL boilerplate chunks
-3. **Per-module Frobenius clamp:** Keeps `||scale * (B @ A)||_F <= 0.15` in $O(r^2(d_{\text{in}} + d_{\text{out}}))$ via Gram trace
+Every row reports the **complete** active GPU state (`hot_pinned + rolling_tail + dec_working + linear_ssm`), query/decode peak VRAM, real NVMe disk size (`O_DIRECT=True`), and **both** `refresh_interval=1` (100% uncached NVMe `pread` on every decode step) and `refresh_interval=16` (amortized decode working set) under `0 MiB` Host RAM and `64 MiB` `.idx` LRU:
 
-Result: next-token KL dropped **`171×–710×`** (`0% → 100%` at `32k`/`64k`), query p50 dropped **`6.25×`** (`2,132 → 341.3 ms`), and prefill speed rose **`+22%`** (`1,429 → 1,740 tok/s`).
+| Context `L` | Active GPU State *(Full Sum)* | Query Peak VRAM | NVMe Disk (`O_DIRECT`) | RSS Drift (`0 MiB` LRU) | `0 MiB` LRU Decode *(Uncached / Amort-16)* | `64 MiB` `.idx` LRU Decode *(Uncached / Amort-16)* |
+|---:|---:|---:|---:|---:|---:|---:|
+| `16,588` | **`108.92 MiB`** | `20.86 GiB` | `231.5 MiB` | `+4.0 MiB` | `2.13` / **`8.92 tok/s`** | `2.51` / **`9.08 tok/s`** |
+| `33,272` | **`109.07 MiB`** | `20.86 GiB` | `402.1 MiB` | **`0 B`** | `2.08` / **`7.59 tok/s`** | `2.31` / **`9.02 tok/s`** |
+| `66,636` | **`109.66 MiB`** | `20.86 GiB` | `743.3 MiB` | **`+8 KiB`** | `2.08` / **`8.67 tok/s`** | `2.24` / **`7.84 tok/s`** |
+| `133,256` | **`109.70 MiB`** | **`20.86 GiB`** | `1,424.5 MiB` | **`+16 KiB`** | `1.89` / **`8.66 tok/s`** | `2.31` / **`8.99 tok/s`** |
 
----
-
-## Quickstart (CPU, `< 5 s`)
-
-```bash
-pip install -e ".[dev]"
-
-# 60-line CPU demo (flat state, noise shedding, fail-closed overflow)
-python examples/quickstart_o1_memory.py
-
-# Dry-run structural benchmark (CPU)
-python benchmarks/reproduce_o1_kvcache.py --mode dry-run --lengths 4096,16384
-
-# Full test suite (39 Python tests + 3 optional Rust tests)
-pytest -v
-(cd hybrid_cls_v2/rust_fast && cargo test)
-```
-
-### Reproduce on GPU (`Qwen4-35B-A3B` or Any HuggingFace Causal LM)
-
-```bash
-pip install -e ".[gpu]"
-
-# Full generative suite (full-speed default)
-python benchmarks/bench_generative_suite.py --mode gpu --model-id gr0010/Qwen4-35B-A3B-TableFree
-
-# 24 GB GPU mode (fits 35B 64k prefill in 23.42 GiB peak VRAM)
-python benchmarks/bench_generative_suite.py --mode gpu --ttt-micro-chunk-size 192
-
-# Optional GPU container with compiled causal_conv1d + flash-attn
-docker build -f docker/Dockerfile.gpu -t hybrid-cls-v2:gpu .
-```
+- **Flat VRAM across `8×` context growth:** Query peak VRAM stays identically **`20.86 GiB`** from `16k` to `133k` tokens; active GPU state stays **`108.9–109.7 MiB`** (`hot = 5.00 MiB`, `tail = 5.00 MiB`, `dec = 37.0–37.8 MiB`, `linear_ssm = 61.88 MiB`).
+- **True `O_DIRECT` verified:** Across every timed query, Linux `/proc/self/io` `read_bytes` delta matches `nvme_bytes_read` byte-for-byte with near-zero RSS growth.
 
 ---
 
-## Minimal Python API
+### Suite 3: Multi-File Codebase + `O(|diff|)` `update_diff()` Zero-Ghosting Proof (`32k` & `66k`)
+
+Day-0 repository has `MIN_TRUST_SCORE = 80` in `src/auth/policy.py` and legacy `rsa` in `Cargo.lock` (expected: `DISPROVEN`). We then modify **only those 2 files** (`MIN_TRUST_SCORE = 95`, `ml-kem-768`) via `engine.update_diff()` and re-query (expected: `HOLDS`, `0%` stale ghosting):
+
+| Context `L` | Full Prefill vs. `update_diff()` | Speedup | Parent Immutable | Tombstoned Blocks Selected | Day-0 Outputs *(vs. Stock Top-1 / KL)* | Post-Diff Outputs | Recall / Ghosting / False Holds |
+|---:|---:|---:|:---:|---:|---|---|---|
+| `33,280` | `16,703 ms` → **`443 ms`** | **`37.7×`** | `True` | **`0`** (`69` masked) | `"80 \| DISPROVEN"`, `"rsa \| DISPROVEN"` *(Top-1 `2/2`, KL `0.044` / `0.031`)* | `"95 \| HOLDS"`, `"ml-kem-768 \| HOLDS"` | **`1.00` / `0.00` / `0`** |
+| `66,520` | `40,078 ms` → **`345 ms`** | **`116.1×`** | `True` | **`0`** (`69` masked) | `"80 \| DISPROVEN"`, `"rsa \| DISPROVEN"` *(Top-1 `2/2`, KL `0.066` / `0.028`)* | `"95 \| HOLDS"`, `"ml-kem-768 \| HOLDS"` | **`1.00` / `0.00` / `0`** |
+
+---
+
+### Suite 4: 4-Way Concurrent Multi-Tenant Read Isolation & HMAC Fail-Closed Gate (`8,192` Tokens)
+
+Four concurrent worker threads query two distinct tenant partitions (`tenant-alpha` and `tenant-beta`) simultaneously over shared `O_RDONLY | O_DIRECT` `ReaderHandle`s:
+
+- **`io_errors = 0`**, **`cross_tenant_bleeds = 0`**
+- **`exact_answer_parity_all_workers = True`** (`logit_cosine_sim = 1.000000`, `max_abs_diff = 0.0` vs. sequential ground truth across all 4 workers)
+- **`wrong_hmac_key_raised_tamper_error = True`**, **`bridge_fail_closed_not_established = True`**
+
+---
+
+## Quick Start (`hkv_cuda_l4`)
 
 ```python
 import torch
-from hybrid_cls_v2 import CLSV2Config, CLSV2Engine, Qwen4HybridMiniModel, SiteTableExtractor
-
-model = Qwen4HybridMiniModel().eval()
-engine = CLSV2Engine(CLSV2Config(budget_bytes=32 * 1024 * 1024))  # or salience_mode="intrinsic" for 0 regexes
-extractor = SiteTableExtractor()
-
-source = "def verify_access(score: int) -> bool:\n    return score >= 80\n"
-token_ids = torch.tensor(list(source.encode("utf-8")), dtype=torch.long).unsqueeze(0)
-
-# 1. Compress context -> fixed-size cold state (with per-repo HMAC-SHA256 isolation)
-register = engine.prefill(
-    model, token_ids, source_text=source, site_table=extractor.extract(source), repo_id="org/repo"
+from hkv_cuda_l4 import (
+    HKVCudaL4Config,
+    NVMeL4BlockStore,
+    PythonLockfileASTCompactor,
+    Qwen4HKVCudaEngine,
 )
 
-# 2. Materialize active GPU session once
-session = engine.materialize_session(model, register)
+cfg = HKVCudaL4Config.for_qwen4_35b(
+    nvme_root="/mnt/nvme/hkv_store",
+    idx_host_lru_bytes=64 * 1024 * 1024,  # 0 for strict zero host RAM
+    decode_refresh_interval=16,           # 1 for uncached every-step refresh
+)
+store = NVMeL4BlockStore(cfg)
+engine = Qwen4HKVCudaEngine(cfg, store=store)
 
-# 3. Query with fail-closed overflow check
-query_ids = torch.tensor(list(b"verify_access(80)"), dtype=torch.long).unsqueeze(0)
-result = engine.query(model, session, query_ids, query_symbols=["verify_access"])
-assert not result.should_escalate_to_ol
+# 1. Prefill repository once to NVMe L4 (compactor=None -> lossless verbatim source;
+#    pass compactor=PythonLockfileASTCompactor() for opt-in pre-prefill AST compaction)
+handle = engine.prefill_files(
+    model=model,
+    tokenizer=tokenizer,
+    files=[("src/auth/policy.py", policy_v0), ("Cargo.lock", lock_v0)],
+    tenant_id="acme",
+    repo_id="gateway",
+    commit_sha="commit-0",
+    compactor=None,
+)
 
-# 4. Incremental edit update (stays fixed-size)
-diff = 'API_SIGNING_KEY = "9a7e4c1b8f20d635e1a4b9c7d2f08351"\n'
-diff_ids = torch.tensor(list(diff.encode("utf-8")), dtype=torch.long).unsqueeze(0)
-register = engine.update_diff(model, register, diff_ids, diff_text=diff)
+# 2. Query with flat ~109 MiB active GPU state
+res = engine.generate(model, handle, query_ids, max_new_tokens=32)
+print(res.memory.to_dict())
+
+# 3. Incremental O(|diff|) commit update (parent stays immutable; old blocks masked to -inf)
+child_handle = engine.update_diff(
+    model=model,
+    tokenizer=tokenizer,
+    parent_handle=handle,
+    modified_files=[("src/auth/policy.py", policy_v1)],
+    deleted_files=[],
+    new_commit_sha="commit-1",
+)
 ```
 
-For mixed workloads, `HybridServingRouter` routes short single-turn prompts (`L < 8192`, `queries == 1`) straight to native KV (zero TTT prefill cost) and routes long or multi-query sessions to CLS-v2:
+### Running Tests & Benchmarks
 
-```python
-from hybrid_cls_v2 import HybridServingRouter, ServingRouterConfig
+```bash
+# Pure-stdlib O_DIRECT alignment, HMAC manifest, tombstone & compactor tests (no GPU needed)
+python3 -m unittest tests.test_hkv_cuda_l4.TestPureStdlibAlignmentAndManifest -v
 
-router = HybridServingRouter(router_config=ServingRouterConfig(min_cls_tokens=8192, min_reuse_queries=2))
-out = router.query_context(model, token_ids, query_ids, session_key="org/repo", expected_queries=4, source_text=source)
+# Full PyTorch + Triton + Toy 4-suite E2E test suite (12 tests)
+python3 -m unittest tests/test_hkv_cuda_l4.py -v
+
+# Live 48 GB L40S Qwen4-35B-A3B benchmark (all 4 suites)
+python3 benchmarks/bench_l40s_hkv_cuda.py --mode gpu --nvme-dir /mnt/nvme/hkv_bench \
+  --lengths 16384,32768,65536,131072 --output results.json
 ```
 
 ---
 
-## Limitations & Tradeoffs
+## Legacy `v0.6.x` Package (`hybrid_cls_v2/`)
 
-1. **Not lossless past Shannon's bound:** No fixed `27 MiB` state can losslessly store arbitrary dense incompressible facts past capacity. When capacity overflows, CLS-v2 emits `CAPACITY_EXCEEDED` so callers fall back to exact $O(L)$ retrieval/prefill (`75%` raw → `100%` E2E on overloaded Code Q&A, `0` silent false passes).
-2. **Slower initial prefill (amortized on reuse & edits):** 1-step TTT `prefill()` is `2.6×–3.7×` slower than plain forward prefill (`12.3 s` vs `3.3 s` at `16k`; `47.7 s` vs `18.2 s` at `64k`), and 24-token decode is `~5%–8%` slower without compiled `causal_conv1d`. It pays off on multi-query sessions, multi-session memory density (`27 MiB` cold / `~142 MiB` hot), and incremental `update_diff()` (`803–892 ms`, `10.8×–16.5×` faster than full re-prefill).
-3. **24 GB GPU mode trades MoE prefill speed for VRAM:** `--ttt-micro-chunk-size 192` drops live 35B `64k` prefill peak from `34.46 → 23.42 GiB`, but slows 256-expert MoE prefill to `348.3 tok/s` (`5×` slower than `1,740 tok/s` full-chunk default).
-4. **Device & checkpoint scope:** The PyTorch core is device-agnostic (CPU/CUDA/MPS); live 35B receipts ran on an NVIDIA L40S without compiled `causal_conv1d`/`flash_attn`. Validate shadow-mode parity before deploying on custom fine-tuned checkpoints.
+The original `v0.6.1` fixed-`27 MiB` online-TTT LoRA + salience Hippocampus implementation, paper (`paper.pdf`), figures (`assets/`, `docs/figures/`), and historical L40S receipts (`benchmarks/results/l40s_*.json`) remain available under `hybrid_cls_v2/` for reproducibility and comparison.
 
 ---
 
-## Raw Receipts & Docs
+## License & Acknowledgments
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/PRODUCTION_VALIDATION.md`](docs/PRODUCTION_VALIDATION.md)
-- [`benchmarks/results/l40s_low_vram_v061_results.json`](benchmarks/results/l40s_low_vram_v061_results.json) — `v0.6.1` 24 GB GPU mode (`23.424 GiB` peak prefill, `8/8` RULER, `0/8` escalations)
-- [`benchmarks/results/l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neocortex_ablation_results.json) — `v0.6.0` Suite A (`0/16` escalations, flat `20.766 GiB` steady VRAM) + Suite F 5-way ablation
-- [`benchmarks/results/l40s_pure_intrinsic_results.json`](benchmarks/results/l40s_pure_intrinsic_results.json) — `v0.5.0` zero-regex (`_forbid_plugins`) live 35B receipt
-- [`benchmarks/results/l40s_generative_parity_results.json`](benchmarks/results/l40s_generative_parity_results.json) — `v0.4.0` 5-suite hybrid receipt
-- [`benchmarks/results/l40s_qwen4_35b_results.json`](benchmarks/results/l40s_qwen4_35b_results.json) — `4k → 128k` structural scaling receipt
+Released under the **[MIT License](LICENSE)** (`Copyright (c) 2026 Symbolia`).
 
-## License
-
-Released under the **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)** — see [`LICENSE`](LICENSE). Permissive MIT-style rights (including commercial and research use) are granted to everyone except Excluded Parties as defined in Section 2 of [`LICENSE`](LICENSE).
+`hkv_cuda_l4/` builds on the NVMe Direct-I/O L4 block paging and Qwen4 `QSAIndexer` sparse KV architecture introduced in **[HorizonKV (HKV)](https://github.com/ashhart/HKV)** (`Copyright (c) 2026 Ash Hart`, MIT License).
