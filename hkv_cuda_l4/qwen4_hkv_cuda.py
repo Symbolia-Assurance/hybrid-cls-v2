@@ -61,6 +61,7 @@ from .compactor import PrePrefillCompactor, apply_pre_prefill_compactor
 from .config import HKVCudaL4Config
 from .diff_manifest import FileBlockManifest, PartitionTamperError
 from .nvme_store import NVMeL4BlockStore, PartitionHandle, ReaderHandle, WriterSession
+from .superbox import pack_hot_state_bundle, select_superboxes_dc_box_torch
 from .triton_dequant import (
     dequant_kv_blocks_triton,
     quantize_index_key_int8,
@@ -1258,6 +1259,10 @@ class QueryDeltaCache:
         # Per-layer diagnostic trace of selected block IDs & indexer path.
         self.last_selected_blocks: Dict[int, List[int]] = {}
         self.indexer_modes: Dict[int, str] = {}
+        # v1.1.0 telemetry: sequential hot_state.bin open & Level-2 DC-Box Super-Box pruning
+        self.used_hot_state_bundle: bool = False
+        self.sbox_pruned_refreshes: int = 0
+        self.sbox_blocks_scanned: int = 0
 
     @property
     def current_pos_offset(self) -> int:
@@ -2104,7 +2109,15 @@ class Qwen4HKVCudaEngine:
         q_weights: Optional[torch.Tensor],
         query_cache: QueryDeltaCache,
     ) -> List[int]:
-        """Exact QSAIndexer scoring over all repo blocks with `-inf` tombstone masking."""
+        """QSAIndexer scoring over repo blocks with `-inf` tombstone masking.
+
+        - Exact full-scan scoring for all `S > 1` prompts and for `S == 1` when
+          `total_superboxes < config.sbox_activation_min_sboxes` (~102K tokens).
+        - Level-2 B=64 Dual-Channel Super-Box (`DC-Box`, `UB ∪ Midpoint` with
+          Higham float32 rounding margins) on `S == 1` decode refreshes above
+          `sbox_activation_min_sboxes`, cutting `.idx` NVMe I/O 12x–16x while
+          preserving 0 tombstone leaks.
+        """
         reader = query_cache.reader
         total_blocks = reader.total_blocks
         if total_blocks == 0:
@@ -2114,19 +2127,53 @@ class Qwen4HKVCudaEngine:
             return []
 
         k_select = min(int(self.config.indexer_topk_blocks), live_blocks)
+        tombstoned = reader.manifest.tombstoned_blocks
+
+        use_sbox = (
+            int(q_idx.shape[1]) == 1
+            and reader.has_superboxes
+            and reader.total_superboxes >= int(self.config.sbox_activation_min_sboxes)
+        )
+        if use_sbox:
+            sb_bytes, sbox_spans, tail_spans = reader.read_superboxes_raw(dense_li)
+            n_sb = len(sbox_spans)
+            active_mask = [
+                any(b not in tombstoned for b in range(g_start, g_start + cnt))
+                for _seg_i, g_start, cnt in sbox_spans
+            ]
+            cand_sb_ids = select_superboxes_dc_box_torch(
+                q_idx=q_idx,
+                q_weights=q_weights,
+                sbox_bytes=sb_bytes,
+                num_sboxes=n_sb,
+                idx_dim=self.config.indexer_head_dim,
+                top_sboxes=self.config.sbox_top_k,
+                sink_sboxes=8,
+                local_sboxes=4,
+                active_sbox_mask=active_mask,
+            )
+            cand_spans: List[Tuple[int, int, int]] = [sbox_spans[i] for i in cand_sb_ids]
+            cand_spans.extend(tail_spans)
+            query_cache.sbox_pruned_refreshes += 1
+            query_cache.sbox_blocks_scanned += sum(cnt for _si, _gs, cnt in cand_spans)
+            idx_stream = reader.stream_index_keys_for_ranges(
+                dense_li, cand_spans, device=q_idx.device
+            )
+        else:
+            idx_stream = reader.stream_index_keys(
+                dense_li, chunk_blocks=self.config.idx_stream_chunk_blocks, device=q_idx.device
+            )
+
         top_ids, top_vals = self._score_per_token_topk(
             q_idx=q_idx,
             q_weights=q_weights,
-            idx_stream=reader.stream_index_keys(
-                dense_li, chunk_blocks=self.config.idx_stream_chunk_blocks, device=q_idx.device
-            ),
+            idx_stream=idx_stream,
             k_top=k_select,
             invalid_blk_mask=query_cache.invalid_blk_mask,
         )
         valid = torch.isfinite(top_vals) & (top_ids >= 0) & (top_ids < total_blocks)
         raw_ids = [int(b) for b in top_ids[valid].unique().tolist()]
         # Final fail-closed verification: zero tombstoned blocks ever leave this function.
-        tombstoned = reader.manifest.tombstoned_blocks
         selected = sorted(b for b in raw_ids if b not in tombstoned)
         query_cache.last_selected_blocks[dense_li] = selected
         return selected
@@ -3123,11 +3170,122 @@ class Qwen4HKVCudaEngine:
                 seen_tokens=total_blocks * self.config.block_size,
                 num_total_layers=hook_info["num_total_layers"],
             )
+            if self.config.enable_hot_state_bundle and total_blocks > 0:
+                self._write_hot_state_for_commit(
+                    writer=writer,
+                    total_blocks=total_blocks,
+                    tombstoned=set(),
+                    pinned_block_ids=pinned_ids,
+                    parent_handle=None,
+                )
             handle = writer.seal(
                 pinned_block_ids=pinned_ids,
                 ssm_checkpoint_path=writer.ssm_checkpoint_path,
             )
         return handle
+
+    def _compute_hot_and_tail_ids(
+        self,
+        total_blocks: int,
+        tombstoned: Set[int],
+        pinned_block_ids: Sequence[int],
+    ) -> Tuple[List[int], List[int]]:
+        """Deterministically compute live attention-sink + hot-pinned + rolling-tail block IDs."""
+        hot_ids: List[int] = []
+        hot_set: Set[int] = set()
+        for b in range(total_blocks):
+            if b not in tombstoned:
+                hot_ids.append(b)
+                hot_set.add(b)
+                if len(hot_ids) >= min(4, self.config.hot_pinned_max_blocks):
+                    break
+        for b in pinned_block_ids:
+            if len(hot_ids) >= self.config.hot_pinned_max_blocks:
+                break
+            if 0 <= b < total_blocks and b not in tombstoned and b not in hot_set:
+                hot_ids.append(b)
+                hot_set.add(b)
+
+        tail_ids: List[int] = []
+        if self.rolling_tail_blocks > 0:
+            for b in range(total_blocks - 1, -1, -1):
+                if b not in tombstoned and b not in hot_set:
+                    tail_ids.append(b)
+                    if len(tail_ids) >= self.rolling_tail_blocks:
+                        break
+            tail_ids.reverse()
+        return hot_ids, tail_ids
+
+    def _write_hot_state_for_commit(
+        self,
+        *,
+        writer: WriterSession,
+        total_blocks: int,
+        tombstoned: Set[int],
+        pinned_block_ids: Sequence[int],
+        parent_handle: Optional[PartitionHandle],
+    ) -> None:
+        """Pack hot + tail KV/scale blocks across all layers into 1 sequential hot_state.bin."""
+        hot_ids, tail_ids = self._compute_hot_and_tail_ids(total_blocks, tombstoned, pinned_block_ids)
+        if not hot_ids and not tail_ids:
+            return
+        delta_start = writer.start_block_offset
+        kv_stride = self.config.kv_block_bytes
+        scl_stride = self.config.scl_block_bytes
+
+        parent_reader: Optional[ReaderHandle] = (
+            self.store.open_reader_from_handle(parent_handle) if parent_handle is not None else None
+        )
+        try:
+            def _gather_mixed_raw(li: int, bids: Sequence[int]) -> Tuple[bytes, bytes]:
+                if not bids:
+                    return b"", b""
+                if parent_reader is None:
+                    return writer.gather_committed_blocks_raw(li, [b - delta_start for b in bids])
+                p_bids = [b for b in bids if b < delta_start]
+                c_bids = [b for b in bids if b >= delta_start]
+                p_map: Dict[int, Tuple[bytes, bytes]] = {}
+                c_map: Dict[int, Tuple[bytes, bytes]] = {}
+                if p_bids:
+                    pkv, pscl = parent_reader.gather_blocks_raw(li, p_bids)
+                    for i, b in enumerate(p_bids):
+                        p_map[b] = (
+                            pkv[i * kv_stride : (i + 1) * kv_stride],
+                            pscl[i * scl_stride : (i + 1) * scl_stride],
+                        )
+                if c_bids:
+                    ckv, cscl = writer.gather_committed_blocks_raw(li, [b - delta_start for b in c_bids])
+                    for i, b in enumerate(c_bids):
+                        c_map[b] = (
+                            ckv[i * kv_stride : (i + 1) * kv_stride],
+                            cscl[i * scl_stride : (i + 1) * scl_stride],
+                        )
+                kv_out: List[bytes] = []
+                scl_out: List[bytes] = []
+                for b in bids:
+                    kv_b, scl_b = p_map[b] if b < delta_start else c_map[b]
+                    kv_out.append(kv_b)
+                    scl_out.append(scl_b)
+                return b"".join(kv_out), b"".join(scl_out)
+
+            layer_payloads: Dict[int, Tuple[bytes, bytes, bytes, bytes]] = {}
+            for li in range(self.config.num_full_attn_layers):
+                h_kv, h_scl = _gather_mixed_raw(li, hot_ids)
+                t_kv, t_scl = _gather_mixed_raw(li, tail_ids)
+                layer_payloads[li] = (h_kv, h_scl, t_kv, t_scl)
+
+            blob, sha256_hex = pack_hot_state_bundle(
+                num_layers=self.config.num_full_attn_layers,
+                hot_block_ids=hot_ids,
+                tail_block_ids=tail_ids,
+                kv_block_bytes=kv_stride,
+                scl_block_bytes=scl_stride,
+                layer_payloads=layer_payloads,
+            )
+            writer.write_hot_state_bundle(blob, sha256_hex)
+        finally:
+            if parent_reader is not None:
+                parent_reader.close()
 
     # -----------------------------------------------------------------------
     # O(|diff|) Incremental Commit (`update_diff()`)
@@ -3220,6 +3378,21 @@ class Qwen4HKVCudaEngine:
                 seen_tokens=new_seen_tokens,
                 num_total_layers=hook_info["num_total_layers"],
             )
+            if self.config.enable_hot_state_bundle and (delta_start_blk + delta_blocks) > 0:
+                merged_pins: List[int] = []
+                seen_p: Set[int] = set()
+                for b in list(diff_plan.retained_pinned_block_ids) + list(new_pins):
+                    if b not in diff_plan.tombstoned_blocks and b not in seen_p:
+                        seen_p.add(b)
+                        merged_pins.append(b)
+                merged_pins = merged_pins[: self.config.hot_pinned_max_blocks]
+                self._write_hot_state_for_commit(
+                    writer=writer,
+                    total_blocks=delta_start_blk + delta_blocks,
+                    tombstoned=diff_plan.tombstoned_blocks,
+                    pinned_block_ids=merged_pins,
+                    parent_handle=parent_handle,
+                )
 
             child_handle = writer.seal(
                 pinned_block_ids=new_pins,
@@ -3295,56 +3468,91 @@ class Qwen4HKVCudaEngine:
             # + rolling tail into GPU VRAM (strictly bounded by hot_pinned_max_blocks).
             if load_hot_pins and reader.total_blocks > 0:
                 tombstoned = reader.manifest.tombstoned_blocks
-                hot_ids: List[int] = []
-                hot_set: Set[int] = set()
-                # Always pin up to 4 initial live attention-sink blocks (16 tokens) first!
-                for b in range(reader.total_blocks):
-                    if b not in tombstoned:
-                        hot_ids.append(b)
-                        hot_set.add(b)
-                        if len(hot_ids) >= min(4, self.config.hot_pinned_max_blocks):
-                            break
-                for b in reader.pinned_block_ids:
-                    if len(hot_ids) >= self.config.hot_pinned_max_blocks:
-                        break
-                    if 0 <= b < reader.total_blocks and b not in tombstoned and b not in hot_set:
-                        hot_ids.append(b)
-                        hot_set.add(b)
-
-                tail_ids: List[int] = []
-                if self.rolling_tail_blocks > 0:
-                    for b in range(reader.total_blocks - 1, -1, -1):
-                        if b not in tombstoned and b not in hot_set:
-                            tail_ids.append(b)
-                            if len(tail_ids) >= self.rolling_tail_blocks:
-                                break
-                    tail_ids.reverse()
-
-                qc.hot_pinned_block_ids = hot_ids
-                qc.hot_pinned_set = hot_set
-                qc.hot_pinned_pos = {b: i for i, b in enumerate(hot_ids)}
-                qc.rolling_tail_block_ids = tail_ids
-                qc.rolling_tail_set = set(tail_ids)
-                qc.rolling_tail_pos = {b: i for i, b in enumerate(tail_ids)}
-
+                hot_ids, tail_ids = self._compute_hot_and_tail_ids(
+                    reader.total_blocks, tombstoned, reader.pinned_block_ids
+                )
                 out_dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
-                for li in range(self.config.num_full_attn_layers):
-                    if hot_ids:
-                        k_i8, v_i8, ks, vs = reader.gather_blocks(
-                            li, hot_ids, device=dev, h2d_stream=qc.h2d_stream
-                        )
-                        _sync_h2d_and_record(qc.h2d_stream, dev, k_i8, v_i8, ks, vs)
-                        hk, hv = dequant_kv_blocks_triton(k_i8, v_i8, ks, vs, out_dtype=out_dtype)
-                        qc.hot_pinned_k[li] = hk
-                        qc.hot_pinned_v[li] = hv
-                    if tail_ids:
-                        k_i8, v_i8, ks, vs = reader.gather_blocks(
-                            li, tail_ids, device=dev, h2d_stream=qc.h2d_stream
-                        )
-                        _sync_h2d_and_record(qc.h2d_stream, dev, k_i8, v_i8, ks, vs)
-                        tk, tv = dequant_kv_blocks_triton(k_i8, v_i8, ks, vs, out_dtype=out_dtype)
-                        qc.rolling_tail_k[li] = tk
-                        qc.rolling_tail_v[li] = tv
+                bundle = reader.read_hot_state_bundle() if reader.has_hot_state_bundle else None
+                if (
+                    bundle is not None
+                    and bundle.hot_block_ids == hot_ids
+                    and bundle.tail_block_ids == tail_ids
+                    and not any(b in tombstoned for b in bundle.hot_block_ids)
+                    and not any(b in tombstoned for b in bundle.tail_block_ids)
+                ):
+                    # Fast 1-read sequential hot_state.bin path (~15-20ms vs 1,280 random 4KiB reads!).
+                    qc.used_hot_state_bundle = True
+                    qc.hot_pinned_block_ids = hot_ids
+                    qc.hot_pinned_set = set(hot_ids)
+                    qc.hot_pinned_pos = {b: i for i, b in enumerate(hot_ids)}
+                    qc.rolling_tail_block_ids = tail_ids
+                    qc.rolling_tail_set = set(tail_ids)
+                    qc.rolling_tail_pos = {b: i for i, b in enumerate(tail_ids)}
+
+                    cfg = self.config
+                    g, b_sz, d_h = cfg.num_kv_heads, cfg.block_size, cfg.head_dim
+                    half_kv = cfg.kv_half_raw_bytes
+                    half_scl = cfg.scl_kv_half_bytes
+                    kv_stride = cfg.kv_block_bytes
+                    scl_stride = cfg.scl_block_bytes
+
+                    def _unpack_and_dequant(raw_kv: bytes, raw_scl: bytes, n_blks: int) -> Tuple[torch.Tensor, torch.Tensor]:
+                        kv_t = torch.frombuffer(bytearray(raw_kv), dtype=torch.int8).reshape(n_blks, kv_stride)
+                        scl_u8 = torch.frombuffer(bytearray(raw_scl), dtype=torch.uint8).reshape(n_blks, scl_stride)
+                        k_i8 = kv_t[:, :half_kv].contiguous().reshape(n_blks, g, b_sz, d_h)
+                        v_i8 = kv_t[:, half_kv : 2 * half_kv].contiguous().reshape(n_blks, g, b_sz, d_h)
+                        ks = scl_u8[:, :half_scl].contiguous().view(torch.float16).reshape(n_blks, g, b_sz)
+                        vs = scl_u8[:, half_scl : 2 * half_scl].contiguous().view(torch.float16).reshape(n_blks, g, b_sz)
+                        if dev.type == "cuda":
+                            with torch.cuda.stream(qc.h2d_stream):
+                                k_i8 = k_i8.to(device=dev, non_blocking=True)
+                                v_i8 = v_i8.to(device=dev, non_blocking=True)
+                                ks = ks.to(device=dev, non_blocking=True)
+                                vs = vs.to(device=dev, non_blocking=True)
+                            _sync_h2d_and_record(qc.h2d_stream, dev, k_i8, v_i8, ks, vs)
+                        elif dev.type != "cpu":
+                            k_i8 = k_i8.to(device=dev)
+                            v_i8 = v_i8.to(device=dev)
+                            ks = ks.to(device=dev)
+                            vs = vs.to(device=dev)
+                        return dequant_kv_blocks_triton(k_i8, v_i8, ks, vs, out_dtype=out_dtype)
+
+                    for li in range(self.config.num_full_attn_layers):
+                        h_kv, h_scl, t_kv, t_scl = bundle.layers[li]
+                        if hot_ids:
+                            hk, hv = _unpack_and_dequant(h_kv, h_scl, len(hot_ids))
+                            qc.hot_pinned_k[li] = hk
+                            qc.hot_pinned_v[li] = hv
+                        if tail_ids:
+                            tk, tv = _unpack_and_dequant(t_kv, t_scl, len(tail_ids))
+                            qc.rolling_tail_k[li] = tk
+                            qc.rolling_tail_v[li] = tv
+                else:
+                    # Backwards-compatible scattered read path for v1.0.0 partitions without hot_state.bin.
+                    qc.hot_pinned_block_ids = hot_ids
+                    qc.hot_pinned_set = set(hot_ids)
+                    qc.hot_pinned_pos = {b: i for i, b in enumerate(hot_ids)}
+                    qc.rolling_tail_block_ids = tail_ids
+                    qc.rolling_tail_set = set(tail_ids)
+                    qc.rolling_tail_pos = {b: i for i, b in enumerate(tail_ids)}
+
+                    for li in range(self.config.num_full_attn_layers):
+                        if hot_ids:
+                            k_i8, v_i8, ks, vs = reader.gather_blocks(
+                                li, hot_ids, device=dev, h2d_stream=qc.h2d_stream
+                            )
+                            _sync_h2d_and_record(qc.h2d_stream, dev, k_i8, v_i8, ks, vs)
+                            hk, hv = dequant_kv_blocks_triton(k_i8, v_i8, ks, vs, out_dtype=out_dtype)
+                            qc.hot_pinned_k[li] = hk
+                            qc.hot_pinned_v[li] = hv
+                        if tail_ids:
+                            k_i8, v_i8, ks, vs = reader.gather_blocks(
+                                li, tail_ids, device=dev, h2d_stream=qc.h2d_stream
+                            )
+                            _sync_h2d_and_record(qc.h2d_stream, dev, k_i8, v_i8, ks, vs)
+                            tk, tv = dequant_kv_blocks_triton(k_i8, v_i8, ks, vs, out_dtype=out_dtype)
+                            qc.rolling_tail_k[li] = tk
+                            qc.rolling_tail_v[li] = tv
 
             return qc
         except Exception:

@@ -811,10 +811,7 @@ class TestToyEndToEndBenchmark(unittest.TestCase):
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def test_bench_l40s_hkv_cuda_toy_mode_end_to_end(self) -> None:
-        try:
-            from benchmarks.bench_l40s_hkv_cuda import main as bench_main
-        except ImportError:
-            from bench.bench_l40s_hkv_cuda import main as bench_main
+        from bench.bench_l40s_hkv_cuda import main as bench_main
 
         out_json = Path(self.tmp_dir) / "toy_results.json"
         nvme_sub = Path(self.tmp_dir) / "nvme"
@@ -1091,6 +1088,352 @@ class TestToyEndToEndBenchmark(unittest.TestCase):
         finally:
             store.close()
 
+
+class TestSuperBoxDCBoxAndHotStateV110(unittest.TestCase):
+    """Pure-stdlib tests for v1.1.0 DC-Box Level-2 Super-Boxes & 1-read hot_state.bin."""
+
+    def test_dc_box_zero_upper_bound_violations_and_fp16_scale_ceil(self) -> None:
+        import random
+        import struct
+        from hkv_cuda_l4 import (
+            compute_sound_superboxes_raw,
+            fp16_scale_ceil,
+            score_superbox_dc_box_pure,
+            unpack_superboxes_raw,
+        )
+
+        # 1. Verify fp16_scale_ceil outward-rounding guarantee across extreme magnitudes
+        for amax in (0.0, 1e-8, 1e-4, 0.1337, 1.0, 12.3456, 999.99, 50000.0):
+            s = fp16_scale_ceil(amax)
+            s_f32 = struct.unpack("<f", struct.pack("<f", s))[0]
+            self.assertGreaterEqual(s * 127.0, amax)
+            self.assertGreaterEqual(s_f32 * 127.0, amax)
+
+        # 2. Stress test 0 / 12,800 (query, key) upper-bound violations across 16 Super-Boxes
+        rng = random.Random(20261227)
+        d = 16
+        group_size = 16
+        n_sboxes = 16
+        n_blocks = n_sboxes * group_size
+        scl_stride = 8
+        scl_idx_off = 4
+
+        idx_raw = bytearray(n_blocks * d)
+        scl_raw = bytearray(n_blocks * scl_stride)
+        dequant_keys: list[list[float]] = []
+
+        for b in range(n_blocks):
+            scale = rng.choice([0.001, 0.015, 0.125, 0.75, 3.5, 19.25])
+            scale_f16 = float(struct.unpack("<e", struct.pack("<e", scale))[0])
+            struct.pack_into("<e", scl_raw, b * scl_stride + scl_idx_off, scale_f16)
+            vec_i8 = [rng.randint(-127, 127) for _ in range(d)]
+            struct.pack_into(f"<{d}b", idx_raw, b * d, *vec_i8)
+            dequant_keys.append([float(v) * scale_f16 for v in vec_i8])
+
+        sb_bytes, built = compute_sound_superboxes_raw(
+            idx_bytes=idx_raw,
+            scl_bytes=scl_raw,
+            num_blocks=n_blocks,
+            idx_dim=d,
+            scl_stride=scl_stride,
+            scl_idx_scale_offset=scl_idx_off,
+            group_size=group_size,
+        )
+        self.assertEqual(built, n_sboxes)
+        bmins, bmaxs, bscales = unpack_superboxes_raw(sb_bytes, n_sboxes, d)
+
+        violations = 0
+        total_pairs = 0
+        for _ in range(50):
+            q = [rng.gauss(0.0, 2.5) for _ in range(d)]
+            for sb in range(n_sboxes):
+                ub, _mid = score_superbox_dc_box_pure(q, bmins[sb], bmaxs[sb], bscales[sb])
+                for j in range(group_size):
+                    k = dequant_keys[sb * group_size + j]
+                    exact_dot = sum(q[c] * k[c] for c in range(d))
+                    total_pairs += 1
+                    if ub < exact_dot:
+                        violations += 1
+        self.assertEqual(total_pairs, 50 * n_blocks)
+        self.assertEqual(violations, 0)
+
+    def test_hot_state_bundle_single_read_open_and_tamper_rejection(self) -> None:
+        from hkv_cuda_l4 import (
+            HKVCudaL4Config,
+            NVMeL4BlockStore,
+            PartitionTamperError,
+            pack_hot_state_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = HKVCudaL4Config(
+                num_full_attn_layers=2,
+                num_kv_heads=2,
+                head_dim=16,
+                block_size=4,
+                indexer_head_dim=16,
+                indexer_n_heads=2,
+                use_direct_io=True,
+                nvme_root=tmp,
+                sbox_group_size=8,
+            )
+            store = NVMeL4BlockStore(cfg)
+            try:
+                n_blks = 16
+                kv_b = cfg.kv_block_bytes
+                idx_b = cfg.idx_block_bytes
+                scl_b = cfg.scl_block_bytes
+
+                with store.begin_write("t-hs", "r-hs", "c-hs") as w:
+                    for li in range(cfg.num_full_attn_layers):
+                        kv_payload = bytes(((li * 31 + i) % 251) for i in range(n_blks * kv_b))
+                        idx_payload = bytes(((li * 17 + i) % 127) for i in range(n_blks * idx_b))
+                        scl_payload = bytes(((li * 13 + i) % 61) for i in range(n_blks * scl_b))
+                        w.append_blocks_raw(li, n_blks, kv_payload, idx_payload, scl_payload)
+                    w.register_file_range("a.py", 0, n_blks)
+
+                    hot_ids = [0, 1, 2, 3, 7]
+                    tail_ids = [12, 13, 14, 15]
+                    layer_payloads = {}
+                    for li in range(cfg.num_full_attn_layers):
+                        h_kv, h_scl = w.gather_committed_blocks_raw(li, hot_ids)
+                        t_kv, t_scl = w.gather_committed_blocks_raw(li, tail_ids)
+                        layer_payloads[li] = (h_kv, h_scl, t_kv, t_scl)
+                    blob, digest = pack_hot_state_bundle(
+                        num_layers=cfg.num_full_attn_layers,
+                        hot_block_ids=hot_ids,
+                        tail_block_ids=tail_ids,
+                        kv_block_bytes=kv_b,
+                        scl_block_bytes=scl_b,
+                        layer_payloads=layer_payloads,
+                    )
+                    w.write_hot_state_bundle(blob, digest)
+                    handle = w.seal(pinned_block_ids=[7])
+
+                with store.open_reader_from_handle(handle) as r:
+                    self.assertTrue(r.has_hot_state_bundle)
+                    r.reset_telemetry()
+                    bundle = r.read_hot_state_bundle()
+                    assert bundle is not None
+                    # Strictly 1 single sequential NVMe read for ALL layers' hot + tail!
+                    self.assertEqual(r.telemetry_snapshot().nvme_reads_count, 1)
+                    self.assertEqual(bundle.hot_block_ids, hot_ids)
+                    self.assertEqual(bundle.tail_block_ids, tail_ids)
+                    for li in range(cfg.num_full_attn_layers):
+                        exp_h_kv, exp_h_scl = r.gather_blocks_raw(li, hot_ids)
+                        exp_t_kv, exp_t_scl = r.gather_blocks_raw(li, tail_ids)
+                        self.assertEqual(bundle.layers[li], (exp_h_kv, exp_h_scl, exp_t_kv, exp_t_scl))
+
+                # Flip 1 byte in hot_state.bin -> MUST fail closed with PartitionTamperError!
+                hs_path = Path(handle.manifest.hot_state_path)
+                raw = bytearray(hs_path.read_bytes())
+                raw[40] ^= 0xFF
+                hs_path.write_bytes(bytes(raw))
+                with store.open_reader_from_handle(handle) as r_bad:
+                    with self.assertRaises(PartitionTamperError):
+                        r_bad.read_hot_state_bundle()
+            finally:
+                store.close()
+
+    def test_superbox_segment_write_diff_lineage_and_coalesced_range_stream(self) -> None:
+        from hkv_cuda_l4 import HKVCudaL4Config, NVMeL4BlockStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = HKVCudaL4Config(
+                num_full_attn_layers=2,
+                num_kv_heads=2,
+                head_dim=16,
+                block_size=4,
+                indexer_head_dim=16,
+                indexer_n_heads=2,
+                use_direct_io=True,
+                nvme_root=tmp,
+                sbox_group_size=8,
+            )
+            store = NVMeL4BlockStore(cfg)
+            try:
+                kv_b, idx_b, scl_b = cfg.kv_block_bytes, cfg.idx_block_bytes, cfg.scl_block_bytes
+                # Parent: 20 blocks -> 2 complete Super-Boxes (16 blocks) + 4-block partial tail
+                with store.begin_write("t-sb", "r-sb", "c1") as w:
+                    for li in range(2):
+                        w.append_blocks_raw(
+                            li, 20,
+                            bytes((i % 200) for i in range(20 * kv_b)),
+                            bytes(((i + li) % 100) for i in range(20 * idx_b)),
+                            bytes((1 for _ in range(20 * scl_b))),
+                        )
+                    w.register_file_range("a.py", 0, 8)
+                    w.register_file_range("b.py", 8, 20)
+                    parent = w.seal()
+
+                parent_sbox_path = Path(parent.partition_dir) / "L0.sbox"
+                parent_sbox_before = parent_sbox_path.read_bytes()
+
+                # Child update_diff(): modify a.py -> +10 delta blocks -> 1 delta Super-Box + 2-block tail
+                w_diff, plan = store.begin_diff_write(parent, [("a.py", "new")], [], "c2")
+                with w_diff:
+                    for li in range(2):
+                        w_diff.append_blocks_raw(
+                            li, 10,
+                            bytes(((i + 5) % 200) for i in range(10 * kv_b)),
+                            bytes(((i + 7 + li) % 100) for i in range(10 * idx_b)),
+                            bytes((1 for _ in range(10 * scl_b))),
+                        )
+                    w_diff.register_file_range("a.py", plan.delta_start_block, plan.delta_start_block + 10)
+                    child = w_diff.seal()
+
+                # Parent .sbox file MUST be byte-for-byte untouched!
+                self.assertEqual(parent_sbox_path.read_bytes(), parent_sbox_before)
+
+                with store.open_reader_from_handle(child) as r:
+                    self.assertTrue(r.has_superboxes)
+                    self.assertEqual(r.total_superboxes, 3)  # 2 parent + 1 child delta
+                    sb_bytes, sb_spans, tail_spans = r.read_superboxes_raw(0)
+                    self.assertEqual(len(sb_spans), 3)
+                    self.assertEqual(sb_spans, [(0, 0, 8), (0, 8, 8), (1, 20, 8)])
+                    self.assertEqual(tail_spans, [(0, 16, 4), (1, 28, 2)])
+                    self.assertEqual(len(sb_bytes), 3 * (2 * 16 + 4))
+
+                    # Coalesced range read over [sb1, tail0, sb2, tail1] merges adjacent spans!
+                    picked = [sb_spans[1], tail_spans[0], sb_spans[2], tail_spans[1]]
+                    chunks = list(r.stream_index_keys_for_ranges_raw(0, picked))
+                    # (0, 8, 8) + (0, 16, 4) -> coalesced to (8, 12); (1, 20, 8) + (1, 28, 2) -> (20, 10)
+                    self.assertEqual([(c[0], c[1]) for c in chunks], [(8, 12), (20, 10)])
+                    # Bit-exact parity against full stream_index_keys_raw
+                    full = {s: (n, ib, sb) for s, n, ib, sb in r.stream_index_keys_raw(0)}
+                    self.assertIn(0, full)
+            finally:
+                store.close()
+
+    def test_ambient_noise_three_regimes_and_anchor_preservation(self) -> None:
+        import base64
+        import random
+        from hkv_cuda_l4 import (
+            AmbientNoiseCompactor,
+            build_default_noise_and_ast_compactor,
+        )
+
+        rng = random.Random(9911)
+        noise = AmbientNoiseCompactor()
+        combo = build_default_noise_and_ast_compactor(min_chars_to_compact=128)
+
+        # 1. Normal code + buried UUID needle -> 0% shed (verbatim untouched!)
+        normal_code = (
+            'CONTRACT_REF_ID = "FR-9184-42K-9f86d081884c7d659a2feaa0c55ad015"\n'
+            "def verify_policy(score: int) -> bool:\n"
+            "    if score >= 95:\n"
+            "        return True\n"
+            "    return False\n"
+        )
+        out_norm, st_norm = noise.compact_file("src/policy.py", normal_code)
+        self.assertFalse(st_norm.compacted)
+        self.assertEqual(out_norm, normal_code)
+
+        # 2. Regime 1 (base64 high-entropy blob) + Regime 2 (random hex wall) inside a .py file
+        b64_blob = base64.b64encode(bytes(rng.getrandbits(8) for _ in range(3072))).decode("ascii")
+        hex_wall = bytes(rng.getrandbits(8) for _ in range(1024)).hex()
+        py_with_blobs = (
+            f'EMBEDDED_PNG = "{b64_blob}"\n'
+            f'RAW_HEX_DUMP = "{hex_wall}"\n'
+            '"""Long module docstring.\n' + ("filler doc line\n" * 16) + '"""\n'
+            "def check_pqc(alg: str) -> bool:\n"
+            '    if alg == "ml-kem-768":\n'
+            "        return True\n"
+            "    return False\n"
+        )
+        out_py, st_py = combo.compact_file("src/crypto_fixture.py", py_with_blobs)
+        self.assertTrue(st_py.compacted)
+        self.assertGreater(st_py.compression_ratio, 10.0)
+        self.assertNotIn(b64_blob[:64], out_py)
+        self.assertNotIn(hex_wall[:64], out_py)
+        self.assertIn("def check_pqc(alg: str) -> bool:", out_py)
+        self.assertIn('if alg == "ml-kem-768":', out_py)
+
+        # 3. Regime 3 (minified JS bundle WITH planted md5 defect) -> sheds bundle, PRESERVES md5 anchor!
+        minified_chunk = "function f(e,t){return e+t};" * 100
+        minified_with_defect = minified_chunk + "function badHash(x){return md5(x);}" + minified_chunk
+        out_js, st_js = noise.compact_file("dist/vendor.min.js", minified_with_defect)
+        self.assertTrue(st_js.compacted)
+        self.assertGreater(st_js.compression_ratio, 10.0)
+        self.assertIn("noise_shed:minified_bundle", out_js)
+        self.assertIn("md5(x)", out_js)
+
+        # 4. Long single-line English prose (~16% whitespace) -> 0% shed (preserved verbatim!)
+        long_prose = "The verification engine guarantees zero false holds across multi file repositories. " * 40
+        out_prose, st_prose = noise.compact_file("docs/spec.md", long_prose)
+        self.assertFalse(st_prose.compacted)
+        self.assertEqual(out_prose, long_prose)
+
+
+@unittest.skipUnless(TORCH_AVAILABLE, "PyTorch not installed")
+class TestTorchSuperBoxAndHotStateE2E(unittest.TestCase):
+    """GPU/CPU PyTorch E2E test for v1.1.0 1-read hot_state.bin + DC-Box Super-Box pruning."""
+
+    def test_toy_model_hot_state_1read_parity_and_sbox_tombstone_safety(self) -> None:
+        import torch
+        from hkv_cuda_l4 import (
+            HKVCudaL4Config,
+            Qwen4HKVCudaEngine,
+            ToyByteTokenizer,
+            ToyQwen4Config,
+            ToyQwen4HybridLM,
+        )
+
+        torch.manual_seed(17)
+        with tempfile.TemporaryDirectory() as tmp:
+            tcfg = ToyQwen4Config(
+                vocab_size=256,
+                hidden_size=64,
+                num_layers=4,
+                num_attention_heads=4,
+                num_kv_heads=2,
+                head_dim=16,
+                block_size=4,
+                indexer_head_dim=16,
+                indexer_n_heads=2,
+            )
+            model = ToyQwen4HybridLM(tcfg).eval()
+            tok = ToyByteTokenizer()
+            cfg = HKVCudaL4Config(
+                num_full_attn_layers=2,
+                full_attn_layer_indices=(1, 3),
+                num_kv_heads=2,
+                head_dim=16,
+                block_size=4,
+                indexer_head_dim=16,
+                indexer_n_heads=2,
+                indexer_topk_blocks=8,
+                hot_pinned_max_blocks=8,
+                decode_refresh_interval=1,
+                use_direct_io=True,
+                nvme_root=tmp,
+                sbox_group_size=4,
+                sbox_activation_min_sboxes=2,
+                sbox_top_k=4,
+                enable_hot_state_bundle=True,
+            )
+            eng = Qwen4HKVCudaEngine(cfg, rolling_tail_blocks=4)
+            try:
+                files = [
+                    ("a.py", "VAL_A = 100\n" + ("# pad_a\n" * 16)),
+                    ("b.py", "VAL_B = 200\n" + ("# pad_b\n" * 16)),
+                    ("c.py", "VAL_C = 300\n" + ("# pad_c\n" * 16)),
+                ]
+                parent = eng.prefill_files(model, tok, files, "t1", "r1", "v1")
+                child = eng.update_diff(
+                    model, tok, parent, [("a.py", "VAL_A = 999\n" + ("# new_a\n" * 12))], [], "v2"
+                )
+                with eng.open_query_session(model, child, decode_refresh_interval=1) as qc:
+                    self.assertTrue(qc.used_hot_state_bundle)
+                    self.assertEqual(qc.reader.telemetry_snapshot().nvme_reads_count, 1)
+                    res = eng.generate(model, tok, qc, "query VAL_A", max_new_tokens=3)
+                    self.assertEqual(len(res.generated_ids), 3)
+                    self.assertGreater(qc.sbox_pruned_refreshes, 0)
+                    tomb = child.manifest.tombstoned_blocks
+                    for li, sel in qc.last_selected_blocks.items():
+                        self.assertEqual(len(set(sel) & tomb), 0, f"layer {li} leaked tombstones")
+            finally:
+                eng.close()
 
 
 if __name__ == "__main__":

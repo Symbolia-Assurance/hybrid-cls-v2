@@ -65,6 +65,12 @@ from .diff_manifest import (
     sign_manifest,
     verify_manifest,
 )
+from .superbox import (
+    HotStateBundle,
+    compute_sound_superboxes_raw,
+    sbox_record_bytes,
+    unpack_hot_state_bundle,
+)
 
 _IS_LINUX: bool = sys.platform.startswith("linux")
 _IS_DARWIN: bool = sys.platform == "darwin"
@@ -660,6 +666,9 @@ class WriterSession:
         self._layer_local_blocks: Dict[int, int] = {}
         self._file_block_ranges: Dict[str, Tuple[int, int]] = {}
         self._file_metadata: Dict[str, Dict[str, Any]] = {}
+        self._hot_state_path: str = ""
+        self._hot_state_sha256: str = ""
+        self._hot_state_bytes: int = 0
         self._sealed = False
         self._aborted = False
 
@@ -967,6 +976,65 @@ class WriterSession:
             v_scales = v_scales.to(device=device)
         return k_i8, v_i8, k_scales, v_scales
 
+    def gather_committed_blocks_raw(
+        self,
+        layer_idx: int,
+        local_block_ids: Sequence[int],
+    ) -> Tuple[bytes, bytes]:
+        """Pure-stdlib raw gather of already-appended local KV+scale blocks."""
+        if self._sealed or self._aborted:
+            raise RuntimeError("Cannot gather committed blocks from closed WriterSession")
+        li = self._validate_layer_idx(layer_idx)
+        cfg = self.config
+        n = len(local_block_ids)
+        if n == 0:
+            return b"", b""
+        total = self._layer_local_blocks[li]
+        bids = [int(x) for x in local_block_ids]
+        for bid in bids:
+            if bid < 0 or bid >= total:
+                raise IndexError(f"Committed block {bid} out of range [0, {total}) for layer {li}")
+        kv_stride = cfg.kv_block_bytes
+        scl_stride = cfg.scl_block_bytes
+        kv_w = self._kv_writers[li]
+        scl_w = self._scl_writers[li]
+
+        runs: List[Tuple[int, int]] = []
+        s0 = 0
+        for i in range(1, n):
+            if bids[i] != bids[i - 1] + 1:
+                runs.append((bids[s0], bids[i - 1] + 1))
+                s0 = i
+        runs.append((bids[s0], bids[n - 1] + 1))
+
+        kv_parts: List[bytes] = []
+        scl_parts: List[bytes] = []
+        for blk_lo, blk_hi in runs:
+            cnt = blk_hi - blk_lo
+            kv_parts.append(kv_w.read_range(blk_lo * kv_stride, cnt * kv_stride))
+            scl_parts.append(scl_w.read_range(blk_lo * scl_stride, cnt * scl_stride))
+        return b"".join(kv_parts), b"".join(scl_parts)
+
+    def write_hot_state_bundle(self, blob: bytes, sha256_hex: str) -> Tuple[str, str, int]:
+        """Write sequential 4 KiB-aligned ``hot_state.bin`` for 1-read cold session open."""
+        if self._sealed or self._aborted:
+            raise RuntimeError("Cannot write hot_state.bin on closed WriterSession")
+        hot_path = os.path.join(self.partition_dir, "hot_state.bin")
+        writer = _AlignedStreamWriter(
+            hot_path, self.config.use_direct_io, self.config.file_mode, self._store._bounce_pool
+        )
+        try:
+            if blob:
+                writer.write(blob)
+            writer.flush_pad_and_close()
+        except Exception:
+            writer.close_no_flush()
+            raise
+        self._hot_state_path = hot_path
+        self._hot_state_sha256 = str(sha256_hex)
+        self._hot_state_bytes = len(blob)
+        return hot_path, self._hot_state_sha256, self._hot_state_bytes
+
     def seal(
         self,
         file_block_ranges: Optional[Mapping[str, Tuple[int, int]]] = None,
@@ -986,6 +1054,53 @@ class WriterSession:
                 f"Inconsistent block counts across full-attention layers before seal(): {self._layer_local_blocks}"
             )
         delta_blocks = next(iter(counts)) if counts else 0
+
+        # Write per-layer Level-2 Super-Boxes (DC-Box) in O(1) host RAM before closing writers.
+        sb_group = int(self.config.sbox_group_size)
+        n_sboxes_delta = delta_blocks // sb_group if sb_group > 0 else 0
+        if n_sboxes_delta > 0:
+            idx_stride = self.config.idx_block_bytes
+            scl_stride = self.config.scl_block_bytes
+            d_idx = self.config.indexer_head_dim
+            scl_idx_off = self.config.scl_idx_scale_offset
+            # Process up to 256 super-boxes (16,384 blocks) per chunk to keep host RAM bounded.
+            chunk_sboxes = 256
+            for li in range(self.config.num_full_attn_layers):
+                sbox_path = os.path.join(self.partition_dir, f"{self.file_prefix}{li}.sbox")
+                sb_writer = _AlignedStreamWriter(
+                    sbox_path, self.config.use_direct_io, self.config.file_mode, self._store._bounce_pool
+                )
+                try:
+                    sb_done = 0
+                    while sb_done < n_sboxes_delta:
+                        sb_n = min(chunk_sboxes, n_sboxes_delta - sb_done)
+                        blk_start = sb_done * sb_group
+                        blk_n = sb_n * sb_group
+                        idx_raw = self._idx_writers[li].read_range(
+                            blk_start * idx_stride, blk_n * idx_stride
+                        )
+                        scl_raw = self._scl_writers[li].read_range(
+                            blk_start * scl_stride, blk_n * scl_stride
+                        )
+                        sb_bytes, built = compute_sound_superboxes_raw(
+                            idx_bytes=idx_raw,
+                            scl_bytes=scl_raw,
+                            num_blocks=blk_n,
+                            idx_dim=d_idx,
+                            scl_stride=scl_stride,
+                            scl_idx_scale_offset=scl_idx_off,
+                            group_size=sb_group,
+                        )
+                        if built != sb_n:
+                            raise RuntimeError(
+                                f"SuperBox count mismatch on layer {li}: built={built} != expected={sb_n}"
+                            )
+                        sb_writer.write(sb_bytes)
+                        sb_done += sb_n
+                    sb_writer.flush_pad_and_close()
+                except Exception:
+                    sb_writer.close_no_flush()
+                    raise
 
         # Capture direct_io_active after flushing tails (in case a late flush triggers Linux fallback).
         for li in range(self.config.num_full_attn_layers):
@@ -1017,6 +1132,10 @@ class WriterSession:
                 max_pinned_blocks=self.config.hot_pinned_max_blocks,
                 added_file_metadata=merged_added_meta,
                 secret=self.config.hmac_secret,
+                hot_state_path=self._hot_state_path,
+                hot_state_sha256=self._hot_state_sha256,
+                hot_state_bytes=self._hot_state_bytes,
+                sbox_group_size=sb_group,
             )
         else:
             pins: List[int] = []
@@ -1046,6 +1165,10 @@ class WriterSession:
                 segments=segments,
                 layout=layout,
                 file_metadata=merged_added_meta,
+                hot_state_path=self._hot_state_path,
+                hot_state_sha256=self._hot_state_sha256,
+                hot_state_bytes=self._hot_state_bytes,
+                sbox_group_size=sb_group,
             )
             sign_manifest(manifest, self.config.hmac_secret)
 
@@ -1111,12 +1234,18 @@ class _SegmentReadFDs:
         segment: SegmentRef,
         seg_dir: str,
         config: HKVCudaL4Config,
+        sbox_group_size: int = 0,
     ) -> None:
         self.segment = segment
         self.seg_dir = seg_dir
         self.kv_fds: Dict[int, int] = {}
         self.idx_fds: Dict[int, int] = {}
         self.scl_fds: Dict[int, int] = {}
+        self.sbox_fds: Dict[int, int] = {}
+        self.sbox_group_size: int = max(0, int(sbox_group_size))
+        self.num_sboxes: int = (
+            segment.num_blocks // self.sbox_group_size if self.sbox_group_size > 0 else 0
+        )
         self.direct_io_active: bool = True
         self.disk_bytes: int = 0
         self._closed = False
@@ -1124,6 +1253,11 @@ class _SegmentReadFDs:
         exp_kv_size = segment.num_blocks * config.kv_block_bytes
         exp_idx_size = ceil_4096(segment.num_blocks * config.idx_block_bytes)
         exp_scl_size = ceil_4096(segment.num_blocks * config.scl_block_bytes)
+        exp_sbox_size = (
+            ceil_4096(self.num_sboxes * sbox_record_bytes(config.indexer_head_dim))
+            if self.num_sboxes > 0
+            else 0
+        )
 
         try:
             for li in range(config.num_full_attn_layers):
@@ -1150,15 +1284,34 @@ class _SegmentReadFDs:
                     target_map[li] = fd
                     self.direct_io_active = self.direct_io_active and active
                     self.disk_bytes += st_size
+
+                if self.num_sboxes > 0:
+                    sb_path = os.path.join(seg_dir, f"{segment.file_prefix}{li}.sbox")
+                    if os.path.isfile(sb_path):
+                        st_size = os.path.getsize(sb_path)
+                        if st_size < exp_sbox_size:
+                            raise PartitionTamperError(
+                                f"Truncated sbox file {sb_path!r}: size={st_size} < expected={exp_sbox_size}"
+                            )
+                        fd, active = _open_file_direct(
+                            sb_path, writable=False, use_direct_io=config.use_direct_io
+                        )
+                        self.sbox_fds[li] = fd
+                        self.direct_io_active = self.direct_io_active and active
+                        self.disk_bytes += st_size
         except Exception:
             self.close()
             raise
+
+    @property
+    def has_sbox(self) -> bool:
+        return self.num_sboxes == 0 or (len(self.sbox_fds) > 0)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        for group in (self.kv_fds, self.idx_fds, self.scl_fds):
+        for group in (self.kv_fds, self.idx_fds, self.scl_fds, self.sbox_fds):
             for fd in group.values():
                 try:
                     os.close(fd)
@@ -1214,10 +1367,11 @@ class ReaderHandle:
 
         # Open all referenced immutable segments strictly O_RDONLY | O_DIRECT.
         tenant_dir = os.path.dirname(partition_dir)
+        sbox_gs = int(manifest.sbox_group_size or 0)
         try:
             for seg in manifest.effective_segments():
                 seg_dir = os.path.join(tenant_dir, seg.partition_id)
-                seg_fds = _SegmentReadFDs(seg, seg_dir, self.config)
+                seg_fds = _SegmentReadFDs(seg, seg_dir, self.config, sbox_group_size=sbox_gs)
                 self._segments.append(seg_fds)
         except Exception:
             self.close()
@@ -1229,11 +1383,12 @@ class ReaderHandle:
             else bool(self.config.use_direct_io and (_IS_LINUX or _IS_DARWIN))
         )
 
-        # Precompute total on-disk bytes for this partition (segments + manifest + ssm).
+        # Precompute total on-disk bytes for this partition (segments + manifest + ssm + hot_state).
         extra_bytes = 0
         for extra_path in (
             os.path.join(partition_dir, "manifest.json"),
             manifest.ssm_checkpoint_path,
+            manifest.hot_state_path,
         ):
             if extra_path and os.path.isfile(extra_path):
                 try:
@@ -1268,6 +1423,199 @@ class ReaderHandle:
 
     def nvme_disk_bytes(self) -> int:
         return self._nvme_disk_bytes
+
+    @property
+    def has_hot_state_bundle(self) -> bool:
+        return bool(
+            self.manifest.hot_state_path
+            and self.manifest.hot_state_sha256
+            and self.manifest.hot_state_bytes > 0
+        )
+
+    @property
+    def sbox_group_size(self) -> int:
+        return int(self.manifest.sbox_group_size or 0)
+
+    @property
+    def total_superboxes(self) -> int:
+        return sum(s.num_sboxes for s in self._segments)
+
+    @property
+    def has_superboxes(self) -> bool:
+        return (
+            self.sbox_group_size > 0
+            and self.total_superboxes > 0
+            and all(s.has_sbox for s in self._segments)
+        )
+
+    def _read_aligned_slice(self, fd: int, byte_offset: int, byte_len: int) -> Tuple[bytes, int]:
+        """Read arbitrary ``[byte_offset, byte_offset + byte_len)`` via 4 KiB-aligned O_DIRECT."""
+        if byte_len <= 0:
+            return b"", 0
+        aligned_off = (byte_offset // DIRECT_IO_ALIGNMENT) * DIRECT_IO_ALIGNMENT
+        aligned_end = ceil_4096(byte_offset + byte_len)
+        aligned_len = aligned_end - aligned_off
+        lead = byte_offset - aligned_off
+        with self._store._bounce_pool.acquire(aligned_len) as buf:
+            got = self._pread_aligned_with_fallback(buf, fd, aligned_off, aligned_len)
+            if got < lead + byte_len:
+                raise PartitionTamperError(
+                    f"Short O_DIRECT aligned read: got={got} < needed={lead + byte_len}"
+                )
+            return buf.read_bytes(byte_len, start=lead), aligned_len
+
+    def read_hot_state_bundle(self) -> Optional[HotStateBundle]:
+        """Read sequential ``hot_state.bin`` in 1 O_DIRECT read and verify SHA-256 fail-closed."""
+        if self._closed:
+            raise RuntimeError("ReaderHandle is closed")
+        if not self.has_hot_state_bundle:
+            return None
+        path = self.manifest.hot_state_path
+        logical_len = int(self.manifest.hot_state_bytes)
+        if not os.path.isfile(path):
+            raise PartitionTamperError(f"Missing sealed hot_state.bin at {path!r}")
+        aligned_len = ceil_4096(logical_len)
+        st_size = os.path.getsize(path)
+        if st_size < logical_len:
+            raise PartitionTamperError(
+                f"Truncated hot_state.bin at {path!r}: size={st_size} < expected={logical_len}"
+            )
+        t0 = time.perf_counter()
+        fd, _active = _open_file_direct(path, writable=False, use_direct_io=self.config.use_direct_io)
+        try:
+            with self._store._bounce_pool.acquire(aligned_len) as buf:
+                got = self._pread_aligned_with_fallback(buf, fd, 0, aligned_len)
+                if got < logical_len:
+                    raise PartitionTamperError(
+                        f"Short read on hot_state.bin: got={got} < {logical_len}"
+                    )
+                raw = buf.read_bytes(logical_len)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._record_io(1, aligned_len, elapsed_ms)
+        return unpack_hot_state_bundle(
+            raw,
+            expected_sha256=self.manifest.hot_state_sha256,
+            expected_num_layers=self.config.num_full_attn_layers,
+            expected_kv_block_bytes=self.config.kv_block_bytes,
+            expected_scl_block_bytes=self.config.scl_block_bytes,
+        )
+
+    def read_superboxes_raw(
+        self, layer_idx: int
+    ) -> Tuple[bytes, List[Tuple[int, int, int]], List[Tuple[int, int, int]]]:
+        """Read all Level-2 Super-Boxes for ``layer_idx`` across all segments.
+
+        Returns ``(sbox_bytes, sbox_spans, tail_spans)`` where each span is
+        ``(seg_idx, global_start_block, count_blocks)``.
+        """
+        li = self._validate_open_and_layer(layer_idx)
+        if not self.has_superboxes:
+            return b"", [], []
+        rec_sz = sbox_record_bytes(self.config.indexer_head_dim)
+        sb_parts: List[bytes] = []
+        sbox_spans: List[Tuple[int, int, int]] = []
+        tail_spans: List[Tuple[int, int, int]] = []
+        gs = self.sbox_group_size
+
+        for seg_idx, seg_fds in enumerate(self._segments):
+            seg = seg_fds.segment
+            n_sb = seg_fds.num_sboxes
+            if n_sb > 0:
+                fd = seg_fds.sbox_fds[li]
+                logical_len = n_sb * rec_sz
+                t0 = time.perf_counter()
+                raw, aligned_bytes = self._read_aligned_slice(fd, 0, logical_len)
+                self._record_io(1, aligned_bytes, (time.perf_counter() - t0) * 1000.0)
+                sb_parts.append(raw)
+                for sb_i in range(n_sb):
+                    sbox_spans.append((seg_idx, seg.start_block + sb_i * gs, gs))
+            tail_local = n_sb * gs
+            tail_n = seg.num_blocks - tail_local
+            if tail_n > 0:
+                tail_spans.append((seg_idx, seg.start_block + tail_local, tail_n))
+
+        return b"".join(sb_parts), sbox_spans, tail_spans
+
+    def stream_index_keys_for_ranges_raw(
+        self,
+        layer_idx: int,
+        spans: Sequence[Tuple[int, int, int]],
+    ) -> Iterator[Tuple[int, int, bytes, bytes]]:
+        """Read coalesced ``(seg_idx, global_start, count)`` `.idx`/`.scl` spans via O_DIRECT."""
+        li = self._validate_open_and_layer(layer_idx)
+        if not spans:
+            return
+        ordered = sorted(spans, key=lambda x: (x[0], x[1]))
+        merged: List[Tuple[int, int, int]] = []
+        for seg_idx, g_start, count in ordered:
+            if count <= 0:
+                continue
+            if merged and merged[-1][0] == seg_idx and merged[-1][1] + merged[-1][2] >= g_start:
+                p_seg, p_start, p_cnt = merged[-1]
+                new_end = max(p_start + p_cnt, g_start + count)
+                merged[-1] = (p_seg, p_start, new_end - p_start)
+            else:
+                merged.append((seg_idx, g_start, count))
+
+        lru_hit = self._maybe_load_layer_lru(li)
+        idx_stride = self.config.idx_block_bytes
+        scl_stride = self.config.scl_block_bytes
+
+        if lru_hit is not None:
+            full_idx, full_scl = lru_hit
+            for _seg_idx, g_start, count in merged:
+                yield (
+                    g_start,
+                    count,
+                    full_idx[g_start * idx_stride : (g_start + count) * idx_stride],
+                    full_scl[g_start * scl_stride : (g_start + count) * scl_stride],
+                )
+            return
+
+        for seg_idx, g_start, count in merged:
+            seg_fds = self._segments[seg_idx]
+            local_start = g_start - seg_fds.segment.start_block
+            t0 = time.perf_counter()
+            idx_raw, idx_aligned = self._read_aligned_slice(
+                seg_fds.idx_fds[li], local_start * idx_stride, count * idx_stride
+            )
+            scl_raw, scl_aligned = self._read_aligned_slice(
+                seg_fds.scl_fds[li], local_start * scl_stride, count * scl_stride
+            )
+            self._record_io(2, idx_aligned + scl_aligned, (time.perf_counter() - t0) * 1000.0)
+            yield g_start, count, idx_raw, scl_raw
+
+    def stream_index_keys_for_ranges(
+        self,
+        layer_idx: int,
+        spans: Sequence[Tuple[int, int, int]],
+        device: Any = None,
+    ) -> Iterator[Tuple[int, Any, Any]]:
+        """PyTorch tensor stream over coalesced Super-Box candidate spans."""
+        import torch  # Lazy import so pure-stdlib tests work without PyTorch.
+
+        cfg = self.config
+        idx_off = cfg.scl_idx_scale_offset
+        scl_stride = cfg.scl_block_bytes
+        d_idx = cfg.indexer_head_dim
+
+        for start_blk, count, idx_raw, scl_raw in self.stream_index_keys_for_ranges_raw(
+            layer_idx, spans
+        ):
+            idx_t = torch.frombuffer(bytearray(idx_raw), dtype=torch.int8).reshape(count, d_idx)
+            scl_u8 = torch.frombuffer(bytearray(scl_raw), dtype=torch.uint8).reshape(count, scl_stride)
+            idx_scales_t = (
+                scl_u8[:, idx_off : idx_off + 2].contiguous().view(torch.float16).reshape(count)
+            )
+            if device is not None:
+                idx_t = idx_t.to(device=device)
+                idx_scales_t = idx_scales_t.to(device=device)
+            yield start_blk, idx_t, idx_scales_t
 
     def build_invalid_block_mask(self, num_blocks: Optional[int] = None, device: Any = None) -> Any:
         return self.manifest.build_invalid_block_mask(num_blocks=num_blocks, device=device)
@@ -1326,7 +1674,7 @@ class ReaderHandle:
         """Strip Linux ``O_DIRECT`` from all open segment fds (caller holds ``_direct_io_lock``)."""
         for seg_fds in self._segments:
             seg_fds.direct_io_active = False
-            for group in (seg_fds.kv_fds, seg_fds.idx_fds, seg_fds.scl_fds):
+            for group in (seg_fds.kv_fds, seg_fds.idx_fds, seg_fds.scl_fds, seg_fds.sbox_fds):
                 for seg_fd in group.values():
                     try:
                         _disable_linux_o_direct(seg_fd)

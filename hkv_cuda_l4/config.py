@@ -84,6 +84,11 @@ class HKVCudaL4Config:
     pin_bounce_memory: bool = True
     dir_mode: int = 0o700
     file_mode: int = 0o600
+    # v1.1.0: Level-2 DC-Box Super-Box pruning + sequential hot_state.bin fast cold open
+    sbox_group_size: int = 64
+    sbox_activation_min_sboxes: int = 400
+    sbox_top_k: int = 256
+    enable_hot_state_bundle: bool = True
 
     def __post_init__(self) -> None:
         if self.num_full_attn_layers <= 0:
@@ -117,6 +122,14 @@ class HKVCudaL4Config:
         if not isinstance(self.hmac_secret, (bytes, bytearray)) or len(self.hmac_secret) == 0:
             raise ValueError("hmac_secret must be non-empty bytes")
         self.hmac_secret = bytes(self.hmac_secret)
+        if self.sbox_group_size <= 0:
+            raise ValueError(f"sbox_group_size must be > 0, got {self.sbox_group_size}")
+        if self.sbox_activation_min_sboxes < 0:
+            raise ValueError(
+                f"sbox_activation_min_sboxes must be >= 0, got {self.sbox_activation_min_sboxes}"
+            )
+        if self.sbox_top_k <= 0:
+            raise ValueError(f"sbox_top_k must be > 0, got {self.sbox_top_k}")
 
         if self.full_attn_layer_indices is not None:
             indices = tuple(int(i) for i in self.full_attn_layer_indices)

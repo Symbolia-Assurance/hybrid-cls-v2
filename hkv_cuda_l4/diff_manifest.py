@@ -137,6 +137,11 @@ class FileBlockManifest:
     created_at_unix: float = field(default_factory=lambda: round(time.time(), 6))
     schema_version: int = MANIFEST_SCHEMA_VERSION
     hmac_tag: str = ""
+    # v1.1.0 optional authenticated extensions (omitted from JSON when empty for v1.0.0 HMAC parity)
+    hot_state_path: str = ""
+    hot_state_sha256: str = ""
+    hot_state_bytes: int = 0
+    sbox_group_size: int = 0
 
     def __post_init__(self) -> None:
         normalized_ranges: Dict[str, Tuple[int, int]] = {}
@@ -261,6 +266,12 @@ class FileBlockManifest:
             "file_metadata": self.file_metadata,
             "created_at_unix": float(self.created_at_unix),
         }
+        if self.hot_state_path or self.hot_state_sha256 or self.hot_state_bytes > 0:
+            payload["hot_state_path"] = str(self.hot_state_path)
+            payload["hot_state_sha256"] = str(self.hot_state_sha256)
+            payload["hot_state_bytes"] = int(self.hot_state_bytes)
+        if self.sbox_group_size > 0:
+            payload["sbox_group_size"] = int(self.sbox_group_size)
         if include_hmac:
             payload["hmac_tag"] = self.hmac_tag
         return payload
@@ -313,6 +324,10 @@ class FileBlockManifest:
                 created_at_unix=float(data.get("created_at_unix", 0.0)),
                 schema_version=int(data.get("schema_version", MANIFEST_SCHEMA_VERSION)),
                 hmac_tag=str(data.get("hmac_tag", "")),
+                hot_state_path=str(data.get("hot_state_path", "")),
+                hot_state_sha256=str(data.get("hot_state_sha256", "")),
+                hot_state_bytes=int(data.get("hot_state_bytes", 0)),
+                sbox_group_size=int(data.get("sbox_group_size", 0)),
             )
         except PartitionTamperError:
             raise
@@ -470,6 +485,10 @@ class DiffCommitPlan:
         max_pinned_blocks: Optional[int] = None,
         added_file_metadata: Optional[Mapping[str, Dict[str, Any]]] = None,
         secret: Optional[bytes] = None,
+        hot_state_path: str = "",
+        hot_state_sha256: str = "",
+        hot_state_bytes: int = 0,
+        sbox_group_size: int = 0,
     ) -> FileBlockManifest:
         """Assemble (and optionally HMAC-sign) the child ``FileBlockManifest``.
 
@@ -539,6 +558,10 @@ class DiffCommitPlan:
             segments=segments,
             layout={str(k): int(v) for k, v in layout.items()},
             file_metadata=merged_meta,
+            hot_state_path=str(hot_state_path),
+            hot_state_sha256=str(hot_state_sha256),
+            hot_state_bytes=int(hot_state_bytes),
+            sbox_group_size=int(sbox_group_size),
         )
         if secret is not None:
             sign_manifest(manifest, secret)

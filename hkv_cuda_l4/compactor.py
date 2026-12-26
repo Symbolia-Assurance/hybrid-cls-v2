@@ -15,7 +15,11 @@ alignment and fail-closed fallback to verbatim source on any parse error.
 from __future__ import annotations
 
 import ast
+import collections
+import hashlib
+import math
 import re
+import zlib
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
@@ -102,6 +106,198 @@ class CallableCompactor:
 _LOCKFILE_KEEP_RE = re.compile(
     r"^\s*(\[\[package\]\]|name\s*=|version\s*=|dependencies\s*=|\"[A-Za-z0-9_.-]+\",?|\]|source\s*=)"
 )
+_PROTECTED_ANCHOR_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:require_auth|require_signin|login_required|verify_token|authorize|is_authenticated|hmac\.compare_digest)\b"
+    r"|\b(?:ml[_-]?kem|ml[_-]?dsa|slh[_-]?dsa|kyber|dilithium|sphincs|fips[_-]?(?:203|204|205)|rsa|ecdsa|sha1|md5|aes[_-]?gcm|chacha20|pqcrypto|oqs)\b"
+    r"|#!\[forbid\(unsafe_code\)\]|\bunsafe\s*\{|\bunsafe\s+fn\b"
+    r")"
+)
+_LONG_HEX_RUN_RE = re.compile(r"[0-9a-fA-F]{512,}")
+
+
+def shannon_entropy_bpb(data: bytes) -> float:
+    """Zero-order Shannon entropy H0 in bits per byte."""
+    n = len(data)
+    if n == 0:
+        return 0.0
+    counts = collections.Counter(data)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def zlib_compressed_bpb(data: bytes) -> float:
+    """Empirical zlib-compressed bits per byte (incompressibility measure)."""
+    n = len(data)
+    if n == 0:
+        return 0.0
+    return (len(zlib.compress(data, level=6)) * 8.0) / float(n)
+
+
+class AmbientNoiseCompactor:
+    """Three-regime fail-closed ambient noise filter (pure stdlib).
+
+    Sheds non-structural noise BEFORE tokenization / NVMe write while preserving
+    100% of normal source code, short UUIDs/needles, and security/crypto/auth
+    anchors (``FALSE_HOLDS == 0``):
+
+      - Regime 1 (High-entropy blobs): single lines >= ``min_entropy_line_chars``
+        (default 512) with ``min(H0, zlib_bpb) >= tau_noise_bpb`` (default 5.5) —
+        e.g. base64 images, certs, compressed payloads.
+      - Regime 2 (Long random hex walls): single lines >= ``min_entropy_line_chars``
+        containing >= 512 contiguous hex digits with ``zlib_bpb >= 3.8``.
+      - Regime 3 (Minified single-line bundles): lines >= ``min_minified_line_chars``
+        (default 2048) with whitespace ratio < 0.09 (e.g. ``*.min.js``, sourcemaps;
+        normal English prose has ~15-20% whitespace and is never shed).
+        If a minified line contains any protected security/crypto/auth anchor,
+        exact ``±120``-char anchor windows are preserved instead of dropping it!
+    """
+
+    def __init__(
+        self,
+        *,
+        tau_noise_bpb: float = 5.5,
+        min_entropy_line_chars: int = 512,
+        min_minified_line_chars: int = 2048,
+        minified_max_ws_ratio: float = 0.09,
+        anchor_window_chars: int = 120,
+    ) -> None:
+        self.tau_noise_bpb = float(tau_noise_bpb)
+        self.min_entropy_line_chars = max(128, int(min_entropy_line_chars))
+        self.min_minified_line_chars = max(512, int(min_minified_line_chars))
+        self.minified_max_ws_ratio = float(minified_max_ws_ratio)
+        self.anchor_window_chars = max(32, int(anchor_window_chars))
+
+    def _extract_anchor_windows(self, line: str) -> List[str]:
+        windows: List[Tuple[int, int]] = []
+        n = len(line)
+        pad = self.anchor_window_chars
+        for m in _PROTECTED_ANCHOR_RE.finditer(line):
+            lo = max(0, m.start() - pad)
+            hi = min(n, m.end() + pad)
+            if windows and lo <= windows[-1][1]:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], hi))
+            else:
+                windows.append((lo, hi))
+        return [line[lo:hi].strip() for lo, hi in windows[:16]]
+
+    def compact_file(self, path: str, text: str) -> Tuple[str, CompactionStats]:
+        del path
+        orig_len = len(text)
+        if orig_len < self.min_entropy_line_chars:
+            return text, CompactionStats(
+                orig_chars=orig_len,
+                compacted_chars=orig_len,
+                compacted=False,
+                compactor_name="ambient_noise",
+            )
+
+        out_lines: List[str] = []
+        shed_any = False
+
+        for lineno, raw_line in enumerate(text.splitlines(), start=1):
+            n_ch = len(raw_line)
+            if n_ch < self.min_entropy_line_chars:
+                out_lines.append(raw_line)
+                continue
+
+            raw_bytes = raw_line.encode("utf-8", errors="ignore")
+            n_bytes = len(raw_bytes)
+            h0 = shannon_entropy_bpb(raw_bytes)
+            zb = zlib_compressed_bpb(raw_bytes)
+            eff_bpb = min(h0, zb)
+
+            is_high_entropy = eff_bpb >= self.tau_noise_bpb
+            is_hex_wall = (not is_high_entropy) and (_LONG_HEX_RUN_RE.search(raw_line) is not None) and (zb >= 3.8)
+            ws_count = sum(1 for ch in raw_line if ch.isspace())
+            is_minified = (
+                n_ch >= self.min_minified_line_chars
+                and (ws_count / float(n_ch)) < self.minified_max_ws_ratio
+            )
+
+            if not (is_high_entropy or is_hex_wall or is_minified):
+                out_lines.append(raw_line)
+                continue
+
+            anchors = self._extract_anchor_windows(raw_line)
+            digest12 = hashlib.sha256(raw_bytes).hexdigest()[:12]
+
+            if (is_high_entropy or is_hex_wall) and anchors:
+                # Fail closed on high-entropy/hex lines that contain a protected anchor.
+                out_lines.append(raw_line)
+                continue
+
+            regime = (
+                "high_entropy"
+                if is_high_entropy
+                else ("hex_wall" if is_hex_wall else "minified_bundle")
+            )
+            stub = f"# L{lineno}: [noise_shed:{regime} bytes={n_bytes} bpb={eff_bpb:.2f} sha256={digest12}]"
+            if anchors:
+                # Preserve exact security/crypto/auth anchor windows from minified bundles!
+                stub = stub + "\n" + "\n".join(f"# L{lineno} anchor: {w}" for w in anchors)
+            if len(stub) < n_ch:
+                out_lines.append(stub)
+                shed_any = True
+            else:
+                out_lines.append(raw_line)
+
+        if not shed_any:
+            return text, CompactionStats(
+                orig_chars=orig_len,
+                compacted_chars=orig_len,
+                compacted=False,
+                compactor_name="ambient_noise",
+            )
+
+        rendered = "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
+        if len(rendered) >= orig_len:
+            return text, CompactionStats(
+                orig_chars=orig_len,
+                compacted_chars=orig_len,
+                compacted=False,
+                compactor_name="ambient_noise",
+            )
+        return rendered, CompactionStats(
+            orig_chars=orig_len,
+            compacted_chars=len(rendered),
+            compacted=True,
+            compactor_name="ambient_noise",
+        )
+
+
+class CompositeCompactor:
+    """Chain multiple ``PrePrefillCompactor`` stages deterministically (e.g. Noise -> AST)."""
+
+    def __init__(self, stages: Sequence[PrePrefillCompactor], name: str = "composite") -> None:
+        self._stages = tuple(stages)
+        self._name = str(name)
+
+    def compact_file(self, path: str, text: str) -> Tuple[str, CompactionStats]:
+        orig_len = len(text)
+        cur = text
+        any_compacted = False
+        for stage in self._stages:
+            nxt, st = stage.compact_file(path, cur)
+            if st.compacted and len(nxt) < len(cur):
+                cur = nxt
+                any_compacted = True
+        return cur, CompactionStats(
+            orig_chars=orig_len,
+            compacted_chars=len(cur),
+            compacted=any_compacted and (len(cur) < orig_len),
+            compactor_name=self._name,
+        )
+
+
+def build_default_noise_and_ast_compactor(min_chars_to_compact: int = 256) -> CompositeCompactor:
+    """Default 2-stage compactor: Three-Regime Ambient Noise Gate -> Python/Lockfile AST."""
+    return CompositeCompactor(
+        stages=(
+            AmbientNoiseCompactor(),
+            PythonLockfileASTCompactor(min_chars_to_compact=min_chars_to_compact),
+        ),
+        name="ambient_noise+python_lockfile_ast",
+    )
 
 
 class PythonLockfileASTCompactor:

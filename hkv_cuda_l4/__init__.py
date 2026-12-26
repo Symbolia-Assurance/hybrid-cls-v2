@@ -25,12 +25,17 @@ import importlib
 from typing import Any, Dict, Tuple
 
 from .compactor import (
+    AmbientNoiseCompactor,
     CallableCompactor,
     CompactionStats,
+    CompositeCompactor,
     IdentityCompactor,
     PrePrefillCompactor,
     PythonLockfileASTCompactor,
     apply_pre_prefill_compactor,
+    build_default_noise_and_ast_compactor,
+    shannon_entropy_bpb,
+    zlib_compressed_bpb,
 )
 from .config import (
     DEFAULT_HMAC_DEV_SECRET,
@@ -62,6 +67,22 @@ from .nvme_store import (
     PartitionHandle,
     ReaderHandle,
     WriterSession,
+)
+from .superbox import (
+    HIGHAM_FP32_EPS,
+    HOT_STATE_MAGIC,
+    HOT_STATE_VERSION,
+    SUPERBOX_DEFAULT_GROUP_SIZE,
+    HotStateBundle,
+    compute_sound_superboxes_raw,
+    fp16_scale_ceil,
+    higham_margin_coeff,
+    pack_hot_state_bundle,
+    sbox_record_bytes,
+    score_superbox_dc_box_pure,
+    select_superboxes_dc_box_torch,
+    unpack_hot_state_bundle,
+    unpack_superboxes_raw,
 )
 
 # Lazy re-exports for CUDA/PyTorch/Triton engine & router modules (owned by qwen4-cuda-dev).
@@ -104,7 +125,12 @@ __all__ = [
     "PrePrefillCompactor",
     "IdentityCompactor",
     "CallableCompactor",
+    "AmbientNoiseCompactor",
+    "CompositeCompactor",
     "PythonLockfileASTCompactor",
+    "build_default_noise_and_ast_compactor",
+    "shannon_entropy_bpb",
+    "zlib_compressed_bpb",
     "apply_pre_prefill_compactor",
     # config
     "DIRECT_IO_ALIGNMENT",
@@ -134,6 +160,21 @@ __all__ = [
     "WriterSession",
     "ReaderHandle",
     "NVMeL4BlockStore",
+    # superbox (v1.1.0 DC-Box + hot_state.bin)
+    "SUPERBOX_DEFAULT_GROUP_SIZE",
+    "HIGHAM_FP32_EPS",
+    "HOT_STATE_MAGIC",
+    "HOT_STATE_VERSION",
+    "HotStateBundle",
+    "fp16_scale_ceil",
+    "sbox_record_bytes",
+    "higham_margin_coeff",
+    "compute_sound_superboxes_raw",
+    "unpack_superboxes_raw",
+    "score_superbox_dc_box_pure",
+    "select_superboxes_dc_box_torch",
+    "pack_hot_state_bundle",
+    "unpack_hot_state_bundle",
     # lazy CUDA/engine/router exports
     *_LAZY_EXPORTS.keys(),
 ]
