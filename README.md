@@ -81,7 +81,9 @@ Receipts: [`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neoco
 ![O(1) Register and Flat VRAM Scaling](docs/figures/fig2_vram_and_register_o1_scaling.svg)
 
 ### 4. Dense Verbatim Code Continuation Ablation & Capability Retention (`Suite F`)
-Targeted Q&A hits `100%` (`KL ~0.01`) when key facts fit in capacity, whereas this stress test scores unbounded token-for-token continuation over every comment, identifier, and formatting detail of an unseen `512`-token file slice after discarding `~96%` of the preceding `32k` codebase. Lower NLL recovery on unbounded generation does **not** mean the compressed memory is failing to store salient information or add value — it simply reflects that a fixed `27 MB` register is designed for salient retrieval and bounded-state recall rather than verbatim token-for-token generative parity with a full $O(L)$ KV cache on open-ended generation.
+Targeted Q&A hits `100%` (`KL ~0.01`) when key facts fit in capacity, whereas this stress test scores unbounded token-for-token continuation over every comment, identifier, and formatting detail of an unseen `512`-token file slice after discarding `~96%` of the preceding `32k` codebase. 
+
+Lower NLL recovery on unbounded generation does **not** mean the compressed memory is failing to store salient information or add value - it simply reflects that a fixed `27 MB` register is designed for salient retrieval and bounded-state recall rather than verbatim token-for-token generative parity with a full $O(L)$ KV cache on open-ended generation, and that high surprisal input tokens play a disproportionate role in conditioning model next token generation.
 
 Real `hybrid_cls_v2/*.py` source prefix (`16,384` & `32,768` tokens) predicting a strictly held-out `512`-token `engine.py` continuation ([`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neocortex_ablation_results.json)):
 
