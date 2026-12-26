@@ -1,0 +1,1092 @@
+{
+  "chat_framing": {
+    "enable_thinking_disabled": true,
+    "mode": "chat_template_enable_thinking_false"
+  },
+  "cls_v2_config": {
+    "budget_bytes": 33554432,
+    "chunk_size": 1024,
+    "kv_quant_bits": 4,
+    "max_hippocampus_tokens": 1536,
+    "salience_mode": "hybrid",
+    "ttt_steps": 1,
+    "zero_regex_enforced": false
+  },
+  "max_new_tokens": 24,
+  "mode": "gpu",
+  "model": "gr0010/Qwen4-35B-A3B-TableFree@da45ea60c49a",
+  "schema": "hybrid_cls_v2.generative_suite.v040",
+  "suites": {
+    "neocortex_ablation": {
+      "corpus": "real_hybrid_cls_v2_python_source",
+      "lengths_tested": [
+        16384,
+        32768
+      ],
+      "results_by_length": [
+        {
+          "continuation_tokens": 512,
+          "full_kv": {
+            "mean_nll_nats": 0.173898,
+            "perplexity": 1.1899,
+            "persistent_session_bytes": 410931440,
+            "prefill_ms": 3294.188,
+            "prefill_peak_vram_bytes": 23078098944,
+            "serving_steady_vram_bytes": 22556825600,
+            "status": "OK",
+            "tokens_scored": 511.0
+          },
+          "hippocampus_only": {
+            "cold_register_bytes": 28515492,
+            "hippocampus_bytes": 6292,
+            "hippocampus_valid_tokens": 1264,
+            "hot_hippocampus_kv_bytes": 91597040,
+            "hot_neocortex_adapter_bytes": 57016320,
+            "hot_session_total_bytes": 148613360,
+            "max_hippocampus_tokens": 1536,
+            "mean_kl_vs_full_kv_nats": 0.362942,
+            "mean_nll_nats": 0.573298,
+            "neocortex_bytes": 28509200,
+            "nll_gain_vs_zero_context_nats": 0.566497,
+            "nll_recovery_vs_full_kv_pct": 58.65,
+            "perplexity": 1.7741,
+            "persistent_session_bytes": 28515492,
+            "prefill_peak_vram_bytes": 25715557376,
+            "prefill_plus_materialize_ms": 4120.361,
+            "serving_steady_vram_bytes": 22294507520,
+            "tokens_scored": 511.0,
+            "ttt_chunks_habituated": 0.0,
+            "ttt_max_delta_fro_norm": 0.001017,
+            "ttt_steps": 0,
+            "ttt_steps_run": 0.0,
+            "ttt_trust_region_clamps": 0.0
+          },
+          "hybrid_cls_v2": {
+            "cold_register_bytes": 28515492,
+            "hippocampus_bytes": 6292,
+            "hippocampus_valid_tokens": 1264,
+            "hot_hippocampus_kv_bytes": 91597040,
+            "hot_neocortex_adapter_bytes": 57016320,
+            "hot_session_total_bytes": 148613360,
+            "max_hippocampus_tokens": 1536,
+            "mean_kl_vs_full_kv_nats": 0.358648,
+            "mean_nll_nats": 0.568569,
+            "neocortex_bytes": 28509200,
+            "nll_gain_vs_zero_context_nats": 0.571226,
+            "nll_recovery_vs_full_kv_pct": 59.14,
+            "perplexity": 1.7657,
+            "persistent_session_bytes": 28515492,
+            "prefill_peak_vram_bytes": 36997123072,
+            "prefill_plus_materialize_ms": 12220.245,
+            "serving_steady_vram_bytes": 22294507520,
+            "tokens_scored": 511.0,
+            "ttt_chunks_habituated": 0.0,
+            "ttt_max_delta_fro_norm": 0.1455,
+            "ttt_steps": 1,
+            "ttt_steps_run": 16.0,
+            "ttt_trust_region_clamps": 465.0
+          },
+          "neocortex_contribution_deltas": {
+            "hybrid_kl_drop_vs_hippocampus_only_nats": 0.004294,
+            "hybrid_nll_drop_vs_hippocampus_only_nats": 0.004729,
+            "neocortex_only_kl_drop_vs_zero_nats": 0.11535,
+            "neocortex_only_nll_drop_vs_zero_nats": 0.102269
+          },
+          "neocortex_only": {
+            "cold_register_bytes": 28509348,
+            "general_capability_retention": {
+              "adapted_active_lora_accuracy": 1.0,
+              "base_accuracy": 1.0,
+              "mean_kl_drift_vs_base_nats": 0.008599,
+              "probes": [
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "391",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "391",
+                  "category": "math",
+                  "expected": "391",
+                  "kl_drift_vs_base_nats": 0.018391,
+                  "probe_id": "gen_math_mul"
+                },
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "Tokyo",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "Tokyo",
+                  "category": "geography",
+                  "expected": "Tokyo",
+                  "kl_drift_vs_base_nats": 0.000954,
+                  "probe_id": "gen_geo_japan"
+                },
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "Au",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "Au",
+                  "category": "chemistry",
+                  "expected": "Au",
+                  "kl_drift_vs_base_nats": 0.010293,
+                  "probe_id": "gen_chem_gold"
+                },
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "No",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "No",
+                  "category": "logic",
+                  "expected": "No",
+                  "kl_drift_vs_base_nats": 0.010564,
+                  "probe_id": "gen_logic_syllogism"
+                },
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "O(log n)",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "O(log n)",
+                  "category": "algorithms",
+                  "expected": "O(log n)",
+                  "kl_drift_vs_base_nats": 0.002795,
+                  "probe_id": "gen_algo_bsearch"
+                }
+              ]
+            },
+            "hippocampus_bytes": 148,
+            "hippocampus_valid_tokens": 0,
+            "hot_hippocampus_kv_bytes": 0,
+            "hot_neocortex_adapter_bytes": 57016320,
+            "hot_session_total_bytes": 57016320,
+            "max_hippocampus_tokens": 0,
+            "mean_kl_vs_full_kv_nats": 0.813436,
+            "mean_nll_nats": 1.037526,
+            "neocortex_bytes": 28509200,
+            "nll_gain_vs_zero_context_nats": 0.102269,
+            "nll_recovery_vs_full_kv_pct": 10.59,
+            "perplexity": 2.8222,
+            "persistent_session_bytes": 28509348,
+            "prefill_peak_vram_bytes": 36997123072,
+            "prefill_plus_materialize_ms": 11957.043,
+            "serving_steady_vram_bytes": 22202895360,
+            "tokens_scored": 511.0,
+            "ttt_chunks_habituated": 0.0,
+            "ttt_max_delta_fro_norm": 0.1455,
+            "ttt_steps": 1,
+            "ttt_steps_run": 16.0,
+            "ttt_trust_region_clamps": 478.0
+          },
+          "offset_mode": "piece_align",
+          "prefix_tokens": 16384,
+          "source_files": [
+            "hybrid_cls_v2/config.py",
+            "hybrid_cls_v2/spill_boundary.py",
+            "hybrid_cls_v2/model_compat.py",
+            "hybrid_cls_v2/hippocampus.py",
+            "hybrid_cls_v2/neocortex.py",
+            "hybrid_cls_v2/semantic_salience.py",
+            "hybrid_cls_v2/serving_router.py",
+            "hybrid_cls_v2/router.py",
+            "hybrid_cls_v2/engine.py"
+          ],
+          "zero_context": {
+            "mean_kl_vs_full_kv_nats": 0.928786,
+            "mean_nll_nats": 1.139795,
+            "perplexity": 3.1261,
+            "persistent_session_bytes": 0,
+            "serving_steady_vram_bytes": 22145879040,
+            "tokens_scored": 511.0
+          }
+        },
+        {
+          "continuation_tokens": 512,
+          "full_kv": {
+            "mean_nll_nats": 0.177287,
+            "perplexity": 1.194,
+            "persistent_session_bytes": 756961520,
+            "prefill_ms": 7252.497,
+            "prefill_peak_vram_bytes": 23616572928,
+            "serving_steady_vram_bytes": 22902986752,
+            "status": "OK",
+            "tokens_scored": 511.0
+          },
+          "hippocampus_only": {
+            "cold_register_bytes": 28515492,
+            "hippocampus_bytes": 6292,
+            "hippocampus_valid_tokens": 1373,
+            "hot_hippocampus_kv_bytes": 93901040,
+            "hot_neocortex_adapter_bytes": 57016320,
+            "hot_session_total_bytes": 150917360,
+            "max_hippocampus_tokens": 1536,
+            "mean_kl_vs_full_kv_nats": 0.396655,
+            "mean_nll_nats": 0.595267,
+            "neocortex_bytes": 28509200,
+            "nll_gain_vs_zero_context_nats": 0.544528,
+            "nll_recovery_vs_full_kv_pct": 56.57,
+            "perplexity": 1.8135,
+            "persistent_session_bytes": 28515492,
+            "prefill_peak_vram_bytes": 25715819520,
+            "prefill_plus_materialize_ms": 7754.616,
+            "serving_steady_vram_bytes": 22296942592,
+            "tokens_scored": 511.0,
+            "ttt_chunks_habituated": 0.0,
+            "ttt_max_delta_fro_norm": 0.001017,
+            "ttt_steps": 0,
+            "ttt_steps_run": 0.0,
+            "ttt_trust_region_clamps": 0.0
+          },
+          "hybrid_cls_v2": {
+            "cold_register_bytes": 28515492,
+            "hippocampus_bytes": 6292,
+            "hippocampus_valid_tokens": 1373,
+            "hot_hippocampus_kv_bytes": 93901040,
+            "hot_neocortex_adapter_bytes": 57016320,
+            "hot_session_total_bytes": 150917360,
+            "max_hippocampus_tokens": 1536,
+            "mean_kl_vs_full_kv_nats": 0.381855,
+            "mean_nll_nats": 0.575837,
+            "neocortex_bytes": 28509200,
+            "nll_gain_vs_zero_context_nats": 0.563958,
+            "nll_recovery_vs_full_kv_pct": 58.59,
+            "perplexity": 1.7786,
+            "persistent_session_bytes": 28515492,
+            "prefill_peak_vram_bytes": 36997254144,
+            "prefill_plus_materialize_ms": 23653.567,
+            "serving_steady_vram_bytes": 22296942592,
+            "tokens_scored": 511.0,
+            "ttt_chunks_habituated": 0.0,
+            "ttt_max_delta_fro_norm": 0.1455,
+            "ttt_steps": 1,
+            "ttt_steps_run": 32.0,
+            "ttt_trust_region_clamps": 133.0
+          },
+          "neocortex_contribution_deltas": {
+            "hybrid_kl_drop_vs_hippocampus_only_nats": 0.0148,
+            "hybrid_nll_drop_vs_hippocampus_only_nats": 0.01943,
+            "neocortex_only_kl_drop_vs_zero_nats": 0.118068,
+            "neocortex_only_nll_drop_vs_zero_nats": 0.106313
+          },
+          "neocortex_only": {
+            "cold_register_bytes": 28509348,
+            "general_capability_retention": {
+              "adapted_active_lora_accuracy": 1.0,
+              "base_accuracy": 1.0,
+              "mean_kl_drift_vs_base_nats": 0.009681,
+              "probes": [
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "391",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "391",
+                  "category": "math",
+                  "expected": "391",
+                  "kl_drift_vs_base_nats": 0.012823,
+                  "probe_id": "gen_math_mul"
+                },
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "Tokyo",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "Tokyo",
+                  "category": "geography",
+                  "expected": "Tokyo",
+                  "kl_drift_vs_base_nats": 0.002159,
+                  "probe_id": "gen_geo_japan"
+                },
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "Au",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "Au",
+                  "category": "chemistry",
+                  "expected": "Au",
+                  "kl_drift_vs_base_nats": 0.007541,
+                  "probe_id": "gen_chem_gold"
+                },
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "No",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "No",
+                  "category": "logic",
+                  "expected": "No",
+                  "kl_drift_vs_base_nats": 0.014764,
+                  "probe_id": "gen_logic_syllogism"
+                },
+                {
+                  "adapted_exact_match": true,
+                  "adapted_output": "O(log n)",
+                  "agreed": true,
+                  "base_exact_match": true,
+                  "base_output": "O(log n)",
+                  "category": "algorithms",
+                  "expected": "O(log n)",
+                  "kl_drift_vs_base_nats": 0.011118,
+                  "probe_id": "gen_algo_bsearch"
+                }
+              ]
+            },
+            "hippocampus_bytes": 148,
+            "hippocampus_valid_tokens": 0,
+            "hot_hippocampus_kv_bytes": 0,
+            "hot_neocortex_adapter_bytes": 57016320,
+            "hot_session_total_bytes": 57016320,
+            "max_hippocampus_tokens": 0,
+            "mean_kl_vs_full_kv_nats": 0.821124,
+            "mean_nll_nats": 1.033482,
+            "neocortex_bytes": 28509200,
+            "nll_gain_vs_zero_context_nats": 0.106313,
+            "nll_recovery_vs_full_kv_pct": 11.05,
+            "perplexity": 2.8108,
+            "persistent_session_bytes": 28509348,
+            "prefill_peak_vram_bytes": 36997254144,
+            "prefill_plus_materialize_ms": 23513.968,
+            "serving_steady_vram_bytes": 22203026432,
+            "tokens_scored": 511.0,
+            "ttt_chunks_habituated": 0.0,
+            "ttt_max_delta_fro_norm": 0.1455,
+            "ttt_steps": 1,
+            "ttt_steps_run": 32.0,
+            "ttt_trust_region_clamps": 132.0
+          },
+          "offset_mode": "piece_align",
+          "prefix_tokens": 32768,
+          "source_files": [
+            "hybrid_cls_v2/config.py",
+            "hybrid_cls_v2/spill_boundary.py",
+            "hybrid_cls_v2/model_compat.py",
+            "hybrid_cls_v2/hippocampus.py",
+            "hybrid_cls_v2/neocortex.py",
+            "hybrid_cls_v2/semantic_salience.py",
+            "hybrid_cls_v2/serving_router.py",
+            "hybrid_cls_v2/router.py",
+            "hybrid_cls_v2/engine.py"
+          ],
+          "zero_context": {
+            "mean_kl_vs_full_kv_nats": 0.939192,
+            "mean_nll_nats": 1.139795,
+            "perplexity": 3.1261,
+            "persistent_session_bytes": 0,
+            "serving_steady_vram_bytes": 22146010112,
+            "tokens_scored": 511.0
+          }
+        }
+      ],
+      "suite": "neocortex_ablation"
+    },
+    "ruler_niah": {
+      "lengths_tested": [
+        4096,
+        16384,
+        32768,
+        65536
+      ],
+      "register_bytes_strictly_o1_flat": true,
+      "results_by_length": [
+        {
+          "cls_v2": {
+            "accuracy": 1.0,
+            "escalations": 0,
+            "exact_matches": 4,
+            "hippocampus_valid_tokens": 1372,
+            "peak_vram_bytes": 36997019648,
+            "physical_tensor_bytes": 28515492,
+            "prefill_peak_vram_bytes": 36997019648,
+            "prefill_plus_materialize_ms": 25666.926,
+            "register_bytes": 28515492,
+            "serving_steady_vram_bytes": 22296687616
+          },
+          "cls_vs_full_agreement": 1.0,
+          "context_tokens": 4096,
+          "full_kv": {
+            "accuracy": 1.0,
+            "error": null,
+            "exact_matches": 4,
+            "kv_cache_bytes": 151408880,
+            "oom": false,
+            "peak_vram_bytes": 22818472960,
+            "prefill_ms": 52098.492,
+            "status": "OK"
+          },
+          "mean_next_token_kl_nats": 0.017313,
+          "num_probes": 4,
+          "offset_mode": "piece_align",
+          "probes": [
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2058.202,
+                "normalized": "MK-F422-36FE-535A",
+                "raw_output": "MK-F422-36FE-535A",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.1,
+              "expected": "MK-F422-36FE-535A",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1870.193,
+                "normalized": "MK-F422-36FE-535A",
+                "raw_output": "MK-F422-36FE-535A"
+              },
+              "next_token_kl_nats": 0.006812,
+              "probe_id": "mk_niah_10",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 6364.777,
+                "normalized": "I don't have access to any passkey for \"KEY-ALPHA-10.\" This appears to reference a",
+                "raw_output": "I don't have access to any passkey for \"KEY-ALPHA-10.\" This appears to reference a"
+              }
+            },
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 1884.498,
+                "normalized": "MK-7DF5-DE03-24EA",
+                "raw_output": "MK-7DF5-DE03-24EA",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.5,
+              "expected": "MK-7DF5-DE03-24EA",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1712.058,
+                "normalized": "MK-7DF5-DE03-24EA",
+                "raw_output": "MK-7DF5-DE03-24EA"
+              },
+              "next_token_kl_nats": 0.009416,
+              "probe_id": "mk_niah_50",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2901.585,
+                "normalized": "I don't have access to any passkey for \"KEY-BETA-50.\" This appears to be a reference",
+                "raw_output": "I don't have access to any passkey for \"KEY-BETA-50.\" This appears to be a reference"
+              }
+            },
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 1932.981,
+                "normalized": "MK-0CB8-57DF-C867",
+                "raw_output": "MK-0CB8-57DF-C867",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.9,
+              "expected": "MK-0CB8-57DF-C867",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1745.373,
+                "normalized": "MK-0CB8-57DF-C867",
+                "raw_output": "MK-0CB8-57DF-C867"
+              },
+              "next_token_kl_nats": 0.00504,
+              "probe_id": "mk_niah_90",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2919.52,
+                "normalized": "I don't have access to the passkey for \"KEY-GAMMA-90.\" This appears to be a",
+                "raw_output": "I don't have access to the passkey for \"KEY-GAMMA-90.\" This appears to be a"
+              }
+            },
+            {
+              "category": "multihop_tracking",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2182.4,
+                "normalized": "VAL-E8D6-0C66-0962",
+                "raw_output": "VAL-E8D6-0C66-0962",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.52,
+              "expected": "VAL-E8D6-0C66-0962",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1988.543,
+                "normalized": "VAL-E8D6-0C66-0962",
+                "raw_output": "VAL-E8D6-0C66-0962"
+              },
+              "next_token_kl_nats": 0.047982,
+              "probe_id": "multihop_3hop",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2924.954,
+                "normalized": "I don't have enough information to answer this question. The variable chain VAR-ALPHA-1 \u2192 VAR-BETA",
+                "raw_output": "I don't have enough information to answer this question. The variable chain VAR-ALPHA-1 \u2192 VAR-BETA"
+              }
+            }
+          ],
+          "zero_context": {
+            "accuracy": 0.0,
+            "exact_matches": 0,
+            "memory_bytes": 0
+          }
+        },
+        {
+          "cls_v2": {
+            "accuracy": 1.0,
+            "escalations": 0,
+            "exact_matches": 4,
+            "hippocampus_valid_tokens": 1383,
+            "peak_vram_bytes": 36997120000,
+            "physical_tensor_bytes": 28515492,
+            "prefill_peak_vram_bytes": 36997120000,
+            "prefill_plus_materialize_ms": 12316.011,
+            "register_bytes": 28515492,
+            "serving_steady_vram_bytes": 22297018368
+          },
+          "cls_vs_full_agreement": 1.0,
+          "context_tokens": 16384,
+          "full_kv": {
+            "accuracy": 1.0,
+            "error": null,
+            "exact_matches": 4,
+            "kv_cache_bytes": 410931440,
+            "oom": false,
+            "peak_vram_bytes": 23078095872,
+            "prefill_ms": 3316.292,
+            "status": "OK"
+          },
+          "mean_next_token_kl_nats": 0.010715,
+          "num_probes": 4,
+          "offset_mode": "piece_align",
+          "probes": [
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2289.297,
+                "normalized": "MK-84A9-431B-9508",
+                "raw_output": "MK-84A9-431B-9508",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.1,
+              "expected": "MK-84A9-431B-9508",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 2076.009,
+                "normalized": "MK-84A9-431B-9508",
+                "raw_output": "MK-84A9-431B-9508"
+              },
+              "next_token_kl_nats": 0.009317,
+              "probe_id": "mk_niah_10",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2899.232,
+                "normalized": "I don't have access to any passkey for \"KEY-ALPHA-10.\" This appears to reference a",
+                "raw_output": "I don't have access to any passkey for \"KEY-ALPHA-10.\" This appears to reference a"
+              }
+            },
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2151.838,
+                "normalized": "MK-035A-DEE8-0977",
+                "raw_output": "MK-035A-DEE8-0977",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.5,
+              "expected": "MK-035A-DEE8-0977",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1954.103,
+                "normalized": "MK-035A-DEE8-0977",
+                "raw_output": "MK-035A-DEE8-0977"
+              },
+              "next_token_kl_nats": 0.012814,
+              "probe_id": "mk_niah_50",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2898.705,
+                "normalized": "I don't have access to any passkey for \"KEY-BETA-50.\" This appears to be a reference",
+                "raw_output": "I don't have access to any passkey for \"KEY-BETA-50.\" This appears to be a reference"
+              }
+            },
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2027.932,
+                "normalized": "MK-BE26-36BD-1285",
+                "raw_output": "MK-BE26-36BD-1285",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.9,
+              "expected": "MK-BE26-36BD-1285",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1839.667,
+                "normalized": "MK-BE26-36BD-1285",
+                "raw_output": "MK-BE26-36BD-1285"
+              },
+              "next_token_kl_nats": 0.014706,
+              "probe_id": "mk_niah_90",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2902.857,
+                "normalized": "I don't have access to the passkey for \"KEY-GAMMA-90.\" This appears to be a",
+                "raw_output": "I don't have access to the passkey for \"KEY-GAMMA-90.\" This appears to be a"
+              }
+            },
+            {
+              "category": "multihop_tracking",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2033.388,
+                "normalized": "VAL-C2C9-3E8A-EF27",
+                "raw_output": "VAL-C2C9-3E8A-EF27",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.52,
+              "expected": "VAL-C2C9-3E8A-EF27",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1840.683,
+                "normalized": "VAL-C2C9-3E8A-EF27",
+                "raw_output": "VAL-C2C9-3E8A-EF27"
+              },
+              "next_token_kl_nats": 0.006023,
+              "probe_id": "multihop_3hop",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2911.49,
+                "normalized": "I don't have enough information to answer this question. The variable chain VAR-ALPHA-1 \u2192 VAR-BETA",
+                "raw_output": "I don't have enough information to answer this question. The variable chain VAR-ALPHA-1 \u2192 VAR-BETA"
+              }
+            }
+          ],
+          "zero_context": {
+            "accuracy": 0.0,
+            "exact_matches": 0,
+            "memory_bytes": 0
+          }
+        },
+        {
+          "cls_v2": {
+            "accuracy": 1.0,
+            "escalations": 0,
+            "exact_matches": 4,
+            "hippocampus_valid_tokens": 1374,
+            "peak_vram_bytes": 36997251072,
+            "physical_tensor_bytes": 28515492,
+            "prefill_peak_vram_bytes": 36997251072,
+            "prefill_plus_materialize_ms": 23556.404,
+            "register_bytes": 28515492,
+            "serving_steady_vram_bytes": 22296960000
+          },
+          "cls_vs_full_agreement": 1.0,
+          "context_tokens": 32768,
+          "full_kv": {
+            "accuracy": 1.0,
+            "error": null,
+            "exact_matches": 4,
+            "kv_cache_bytes": 756961520,
+            "oom": false,
+            "peak_vram_bytes": 23616569856,
+            "prefill_ms": 7146.33,
+            "status": "OK"
+          },
+          "mean_next_token_kl_nats": 0.017124,
+          "num_probes": 4,
+          "offset_mode": "piece_align",
+          "probes": [
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2161.876,
+                "normalized": "MK-2E28-CC8C-98B7",
+                "raw_output": "MK-2E28-CC8C-98B7",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.1,
+              "expected": "MK-2E28-CC8C-98B7",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1995.022,
+                "normalized": "MK-2E28-CC8C-98B7",
+                "raw_output": "MK-2E28-CC8C-98B7"
+              },
+              "next_token_kl_nats": 0.007682,
+              "probe_id": "mk_niah_10",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2883.907,
+                "normalized": "I don't have access to any passkey for \"KEY-ALPHA-10.\" This appears to reference a",
+                "raw_output": "I don't have access to any passkey for \"KEY-ALPHA-10.\" This appears to reference a"
+              }
+            },
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2189.36,
+                "normalized": "MK-D0B8-19A4-8E29",
+                "raw_output": "MK-D0B8-19A4-8E29",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.5,
+              "expected": "MK-D0B8-19A4-8E29",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1985.145,
+                "normalized": "MK-D0B8-19A4-8E29",
+                "raw_output": "MK-D0B8-19A4-8E29"
+              },
+              "next_token_kl_nats": 0.00924,
+              "probe_id": "mk_niah_50",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2950.791,
+                "normalized": "I don't have access to any passkey for \"KEY-BETA-50.\" This appears to be a reference",
+                "raw_output": "I don't have access to any passkey for \"KEY-BETA-50.\" This appears to be a reference"
+              }
+            },
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2154.157,
+                "normalized": "MK-4CAE-7382-7920",
+                "raw_output": "MK-4CAE-7382-7920",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.9,
+              "expected": "MK-4CAE-7382-7920",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1961.944,
+                "normalized": "MK-4CAE-7382-7920",
+                "raw_output": "MK-4CAE-7382-7920"
+              },
+              "next_token_kl_nats": 0.012343,
+              "probe_id": "mk_niah_90",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2891.156,
+                "normalized": "I don't have access to the passkey for \"KEY-GAMMA-90.\" This appears to be a",
+                "raw_output": "I don't have access to the passkey for \"KEY-GAMMA-90.\" This appears to be a"
+              }
+            },
+            {
+              "category": "multihop_tracking",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2029.149,
+                "normalized": "VAL-B717-00DA-2646",
+                "raw_output": "VAL-B717-00DA-2646",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.52,
+              "expected": "VAL-B717-00DA-2646",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1842.599,
+                "normalized": "VAL-B717-00DA-2646",
+                "raw_output": "VAL-B717-00DA-2646"
+              },
+              "next_token_kl_nats": 0.03923,
+              "probe_id": "multihop_3hop",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2900.239,
+                "normalized": "I don't have enough information to answer this question. The variable chain VAR-ALPHA-1 \u2192 VAR-BETA",
+                "raw_output": "I don't have enough information to answer this question. The variable chain VAR-ALPHA-1 \u2192 VAR-BETA"
+              }
+            }
+          ],
+          "zero_context": {
+            "accuracy": 0.0,
+            "exact_matches": 0,
+            "memory_bytes": 0
+          }
+        },
+        {
+          "cls_v2": {
+            "accuracy": 1.0,
+            "escalations": 0,
+            "exact_matches": 4,
+            "hippocampus_valid_tokens": 1364,
+            "peak_vram_bytes": 36997513216,
+            "physical_tensor_bytes": 28515492,
+            "prefill_peak_vram_bytes": 36997513216,
+            "prefill_plus_materialize_ms": 47707.237,
+            "register_bytes": 28515492,
+            "serving_steady_vram_bytes": 22297012224
+          },
+          "cls_vs_full_agreement": 1.0,
+          "context_tokens": 65536,
+          "full_kv": {
+            "accuracy": 1.0,
+            "error": null,
+            "exact_matches": 4,
+            "kv_cache_bytes": 1449021680,
+            "oom": false,
+            "peak_vram_bytes": 24946688512,
+            "prefill_ms": 18163.352,
+            "status": "OK"
+          },
+          "mean_next_token_kl_nats": 0.01402,
+          "num_probes": 4,
+          "offset_mode": "piece_align",
+          "probes": [
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2105.676,
+                "normalized": "MK-D152-7CD8-221C",
+                "raw_output": "MK-D152-7CD8-221C",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.1,
+              "expected": "MK-D152-7CD8-221C",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1953.997,
+                "normalized": "MK-D152-7CD8-221C",
+                "raw_output": "MK-D152-7CD8-221C"
+              },
+              "next_token_kl_nats": 0.014848,
+              "probe_id": "mk_niah_10",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 2999.209,
+                "normalized": "I don't have access to any passkey for \"KEY-ALPHA-10.\" This appears to reference a",
+                "raw_output": "I don't have access to any passkey for \"KEY-ALPHA-10.\" This appears to reference a"
+              }
+            },
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2237.485,
+                "normalized": "MK-B965-6078-2764",
+                "raw_output": "MK-B965-6078-2764",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.5,
+              "expected": "MK-B965-6078-2764",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 2074.828,
+                "normalized": "MK-B965-6078-2764",
+                "raw_output": "MK-B965-6078-2764"
+              },
+              "next_token_kl_nats": 0.022712,
+              "probe_id": "mk_niah_50",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 3017.144,
+                "normalized": "I don't have access to any passkey for \"KEY-BETA-50.\" This appears to be a reference",
+                "raw_output": "I don't have access to any passkey for \"KEY-BETA-50.\" This appears to be a reference"
+              }
+            },
+            {
+              "category": "mk_niah",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2227.88,
+                "normalized": "MK-9640-F127-41F6",
+                "raw_output": "MK-9640-F127-41F6",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.9,
+              "expected": "MK-9640-F127-41F6",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 2048.594,
+                "normalized": "MK-9640-F127-41F6",
+                "raw_output": "MK-9640-F127-41F6"
+              },
+              "next_token_kl_nats": 0.00803,
+              "probe_id": "mk_niah_90",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 3002.025,
+                "normalized": "I don't have access to the passkey for \"KEY-GAMMA-90.\" This appears to be a",
+                "raw_output": "I don't have access to the passkey for \"KEY-GAMMA-90.\" This appears to be a"
+              }
+            },
+            {
+              "category": "multihop_tracking",
+              "cls_v2": {
+                "escalated": false,
+                "exact_match": true,
+                "latency_ms": 2093.656,
+                "normalized": "VAL-3AD2-7763-A5F7",
+                "raw_output": "VAL-3AD2-7763-A5F7",
+                "spill_reason": "WITHIN_CAPACITY",
+                "used_fallback_to_full_kv": false
+              },
+              "cls_vs_full_agreed": true,
+              "depth_frac": 0.52,
+              "expected": "VAL-3AD2-7763-A5F7",
+              "full_kv": {
+                "available": true,
+                "exact_match": true,
+                "latency_ms": 1945.381,
+                "normalized": "VAL-3AD2-7763-A5F7",
+                "raw_output": "VAL-3AD2-7763-A5F7"
+              },
+              "next_token_kl_nats": 0.010489,
+              "probe_id": "multihop_3hop",
+              "span_retained_in_hippocampus": true,
+              "zero_context": {
+                "exact_match": false,
+                "latency_ms": 3013.133,
+                "normalized": "I don't have enough information to answer this question. The variable chain VAR-ALPHA-1 \u2192 VAR-BETA",
+                "raw_output": "I don't have enough information to answer this question. The variable chain VAR-ALPHA-1 \u2192 VAR-BETA"
+              }
+            }
+          ],
+          "zero_context": {
+            "accuracy": 0.0,
+            "exact_matches": 0,
+            "memory_bytes": 0
+          }
+        }
+      ],
+      "salience_mode": "hybrid",
+      "suite": "ruler_niah",
+      "zero_regex_enforced": false
+    }
+  },
+  "summary": {
+    "neocortex_ablation": {
+      "16384": {
+        "full_kv_nll": 0.173898,
+        "full_kv_serving_steady_vram_gb": 21.008,
+        "hippocampus_only_nll": 0.573298,
+        "hybrid_cls_v2_nll": 0.568569,
+        "hybrid_nll_drop_vs_hippocampus_only": 0.004729,
+        "hybrid_serving_steady_vram_gb": 20.763,
+        "neocortex_only_nll": 1.037526,
+        "neocortex_only_nll_drop_vs_zero": 0.102269,
+        "zero_nll": 1.139795
+      },
+      "32768": {
+        "full_kv_nll": 0.177287,
+        "full_kv_serving_steady_vram_gb": 21.33,
+        "hippocampus_only_nll": 0.595267,
+        "hybrid_cls_v2_nll": 0.575837,
+        "hybrid_nll_drop_vs_hippocampus_only": 0.01943,
+        "hybrid_serving_steady_vram_gb": 20.766,
+        "neocortex_only_nll": 1.033482,
+        "neocortex_only_nll_drop_vs_zero": 0.106313,
+        "zero_nll": 1.139795
+      }
+    },
+    "ruler_niah": {
+      "cls_v2_acc_by_len": {
+        "16384": 1.0,
+        "32768": 1.0,
+        "4096": 1.0,
+        "65536": 1.0
+      },
+      "full_kv_acc_by_len": {
+        "16384": 1.0,
+        "32768": 1.0,
+        "4096": 1.0,
+        "65536": 1.0
+      },
+      "register_bytes_o1_flat": true,
+      "zero_ctx_acc_by_len": {
+        "16384": 0.0,
+        "32768": 0.0,
+        "4096": 0.0,
+        "65536": 0.0
+      }
+    },
+    "suites_executed": [
+      "ruler_niah",
+      "neocortex_ablation"
+    ],
+    "total_wall_seconds": 446.891
+  },
+  "timestamp_utc": "2026-12-25T23:48:24.959423+00:00"
+}
