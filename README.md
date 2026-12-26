@@ -183,7 +183,7 @@ out = router.query_context(model, token_ids, query_ids, session_key="org/repo", 
 
 ---
 
-## Honest Limitations & Tradeoffs
+## Limitations & Tradeoffs
 
 1. **Not lossless past Shannon's bound:** No fixed `27 MiB` state can losslessly store arbitrary dense incompressible facts past capacity. When capacity overflows, CLS-v2 emits `CAPACITY_EXCEEDED` so callers fall back to exact $O(L)$ retrieval/prefill (`75%` raw → `100%` E2E on overloaded Code Q&A, `0` silent false passes).
 2. **Slower initial prefill (amortized on reuse & edits):** 1-step TTT `prefill()` is `2.6×–3.7×` slower than plain forward prefill (`12.3 s` vs `3.3 s` at `16k`; `47.7 s` vs `18.2 s` at `64k`), and 24-token decode is `~5%–8%` slower without compiled `causal_conv1d`. It pays off on multi-query sessions, multi-session memory density (`27 MiB` cold / `~142 MiB` hot), and incremental `update_diff()` (`803–892 ms`, `10.8×–16.5×` faster than full re-prefill).
