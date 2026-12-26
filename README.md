@@ -9,7 +9,7 @@
 
 ---
 
-## Why `v1.0.0` (`hkv_cuda_l4`)
+## Version 1.x
 
 Earlier `v0.x` releases compressed long contexts into a fixed `27 MiB` online-TTT LoRA + `1,536`-token salience cache — strong for sparse targeted Q&A, but lossy on dense unbounded generation (`~59%` NLL recovery).
 
