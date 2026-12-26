@@ -10,7 +10,7 @@
 
 `hybrid_cls_v2` is a standalone PyTorch (+ optional pure-`std` Rust) library that compresses long LLM contexts into a **fixed-size `27.19 MiB` cold state (`~142 MiB` active on GPU)** instead of keeping a growing $O(L)$ KV cache.
 
-It is **not** magic lossless compression past Shannon's limit. It targets real-world contexts with sparse important facts (codebases, contracts, logs, docs, multi-session agents) and returns an explicit **overflow signal** whenever dense recall exceeds capacity, so callers can fall back to full context instead of silently hallucinating.
+It targets real-world contexts with sparse important facts (codebases, contracts, logs, docs, multi-session agents) and returns an explicit **overflow signal** whenever dense recall exceeds capacity.
 
 ---
 
