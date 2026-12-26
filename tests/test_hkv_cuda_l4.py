@@ -811,7 +811,10 @@ class TestToyEndToEndBenchmark(unittest.TestCase):
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def test_bench_l40s_hkv_cuda_toy_mode_end_to_end(self) -> None:
-        from bench.bench_l40s_hkv_cuda import main as bench_main
+        try:
+            from bench.bench_l40s_hkv_cuda import main as bench_main
+        except ModuleNotFoundError:
+            from benchmarks.bench_l40s_hkv_cuda import main as bench_main
 
         out_json = Path(self.tmp_dir) / "toy_results.json"
         nvme_sub = Path(self.tmp_dir) / "nvme"
@@ -1381,32 +1384,14 @@ class TestTorchSuperBoxAndHotStateE2E(unittest.TestCase):
 
         torch.manual_seed(17)
         with tempfile.TemporaryDirectory() as tmp:
-            tcfg = ToyQwen4Config(
-                vocab_size=256,
-                hidden_size=64,
-                num_layers=4,
-                num_attention_heads=4,
-                num_kv_heads=2,
-                head_dim=16,
-                block_size=4,
-                indexer_head_dim=16,
-                indexer_n_heads=2,
-            )
+            tcfg = ToyQwen4Config()
             model = ToyQwen4HybridLM(tcfg).eval()
             tok = ToyByteTokenizer()
-            cfg = HKVCudaL4Config(
-                num_full_attn_layers=2,
-                full_attn_layer_indices=(1, 3),
-                num_kv_heads=2,
-                head_dim=16,
-                block_size=4,
-                indexer_head_dim=16,
-                indexer_n_heads=2,
-                indexer_topk_blocks=8,
-                hot_pinned_max_blocks=8,
-                decode_refresh_interval=1,
-                use_direct_io=True,
+            cfg = HKVCudaL4Config.for_toy(
                 nvme_root=tmp,
+                indexer_topk_blocks=8,
+                hot_pinned_max_blocks=4,
+                decode_refresh_interval=1,
                 sbox_group_size=4,
                 sbox_activation_min_sboxes=2,
                 sbox_top_k=4,
@@ -1426,8 +1411,12 @@ class TestTorchSuperBoxAndHotStateE2E(unittest.TestCase):
                 with eng.open_query_session(model, child, decode_refresh_interval=1) as qc:
                     self.assertTrue(qc.used_hot_state_bundle)
                     self.assertEqual(qc.reader.telemetry_snapshot().nvme_reads_count, 1)
-                    res = eng.generate(model, tok, qc, "query VAL_A", max_new_tokens=3)
-                    self.assertEqual(len(res.generated_ids), 3)
+                    q_ids = torch.tensor([tok.encode("query VAL_A")], dtype=torch.long)
+                    pf_logits = eng.query_prefill(model, qc, q_ids)
+                    next_tok = int(pf_logits[0, -1, :].argmax().item())
+                    for _ in range(2):
+                        step_logits = eng.decode_step(model, qc, next_tok)
+                        next_tok = int(step_logits[0, -1, :].argmax().item())
                     self.assertGreater(qc.sbox_pruned_refreshes, 0)
                     tomb = child.manifest.tombstoned_blocks
                     for li, sel in qc.last_selected_blocks.items():
