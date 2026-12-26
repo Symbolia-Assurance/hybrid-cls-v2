@@ -14,7 +14,7 @@ It is **not** magic lossless compression past Shannon's limit. It targets real-w
 
 ---
 
-## How It Works (in Plain PyTorch)
+## How It Works
 
 Module names follow McClelland et al.'s (1995) *Complementary Learning Systems* terminology (`neocortex.py` / `hippocampus.py`), but the actual implementation is four simple components:
 
