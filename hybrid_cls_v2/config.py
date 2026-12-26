@@ -51,6 +51,8 @@ class CLSV2Config:
     ttt_lr: float = 3e-3
     ttt_weight_decay: float = 1e-2
     ttt_grad_clip: float = 1.0
+    ttt_micro_chunk_size: int = 0  # 0 = full chunk speed; set e.g. 192 for <24 GiB 35B prefill (RTX 4090)
+    lm_head_chunk_size: int = 128
     lora_alpha: float = 1.0
     max_lora_rank: int = 32
     neocortex_dtype: str = "int8"
@@ -92,6 +94,14 @@ class CLSV2Config:
             raise ValueError(f"window_span_bytes must be >= 4, got {self.window_span_bytes}")
         if self.ttt_steps < 0:
             raise ValueError(f"ttt_steps must be >= 0, got {self.ttt_steps}")
+        if self.ttt_micro_chunk_size < 0:
+            raise ValueError(
+                f"ttt_micro_chunk_size must be >= 0, got {self.ttt_micro_chunk_size}"
+            )
+        if self.lm_head_chunk_size < 0:
+            raise ValueError(
+                f"lm_head_chunk_size must be >= 0, got {self.lm_head_chunk_size}"
+            )
         if self.neocortex_dtype not in ("int8", "fp8"):
             raise ValueError(
                 f"neocortex_dtype must be 'int8' or 'fp8', got {self.neocortex_dtype!r}"

@@ -26,7 +26,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import CLSV2Config
-from .model_compat import estimate_ttt_step_flops, model_forward
+from .model_compat import (
+    backbone_forward_hidden,
+    estimate_ttt_step_flops,
+    model_forward,
+    project_lm_head_slice,
+    resolve_backbone_and_lm_head,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -757,6 +763,10 @@ class NeocortexFastWeights:
             n_lora_p = plan.total_lora_params
             seen_shingles: set[int] = set()
             active_chunk_idx = 0
+            lm_slice = int(getattr(self.config, "lm_head_chunk_size", 128))
+            micro_c_cfg = int(getattr(self.config, "ttt_micro_chunk_size", 192))
+            backbone, lm_head, softcap = resolve_backbone_and_lm_head(model)
+            use_sliced_lm_head = backbone is not None and lm_head is not None and lm_slice > 0
 
             input_grad_handle = None
             if device.type == "cuda" and hasattr(model, "get_input_embeddings"):
@@ -799,62 +809,191 @@ class NeocortexFastWeights:
                         novelty_scale = max(0.15 if active_chunk_idx == 0 else hab_min_novelty, novelty_ratio)
                         active_chunk_idx += 1
 
+                        # Partition chunk into 1-token-overlapping micro-chunks so every next-token pair
+                        # (t, t+1) is covered exactly once while bounding peak autograd VRAM in O(micro_c).
+                        micro_ranges: List[Tuple[int, int]] = []
+                        if micro_c_cfg > 1 and micro_c_cfg < c_len:
+                            m_pos = 0
+                            while m_pos < c_len - 1:
+                                m_end = min(c_len, m_pos + micro_c_cfg)
+                                micro_ranges.append((m_pos, m_end))
+                                if m_end >= c_len:
+                                    break
+                                m_pos = m_end - 1
+                        else:
+                            micro_ranges.append((0, c_len))
+                        n_micro = len(micro_ranges)
+
                         for _ in range(int(self.config.ttt_steps)):
                             opt.zero_grad(set_to_none=True)
-                            with self.apply_adapters(model, adapters, scale=scale):
-                                if device.type == "cuda":
-                                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                                        logits, _, _ = model_forward(
-                                            model, chunk, past_kv=None, pos_offset=0, use_cache=False
-                                        )
-                                else:
-                                    logits, _, _ = model_forward(
-                                        model, chunk, past_kv=None, pos_offset=0, use_cache=False
-                                    )
-                            targets = chunk[0, 1:].clamp(0, logits.shape[-1] - 1)
-                            ce_per_tok = F.cross_entropy(
-                                logits[0, :-1, :].float(),
-                                targets,
-                                reduction="none",
-                            )
-                            if w_chunk is not None:
-                                chunk_nll = float(
-                                    ((ce_per_tok.detach() * w_chunk).sum() / w_chunk.sum().clamp(min=1.0)).item()
-                                )
-                            else:
-                                chunk_nll = float(ce_per_tok.detach().mean().item())
+                            micro_nll_num = 0.0
+                            micro_nll_den = 0.0
+                            micro_backward_ran = 0
+                            micro_flops = 0.0
 
-                            # Skip backward+step on already-memorized low-surprisal boilerplate chunks
-                            if chunk_nll < hab_skip_nll:
+                            for ms, me in micro_ranges:
+                                m_chunk = chunk[:, ms:me]
+                                m_len = int(m_chunk.shape[1])
+                                if m_len <= 1:
+                                    continue
+                                m_w = w_chunk[ms : me - 1] if w_chunk is not None else None
+                                if m_w is not None and float(m_w.sum().item()) < 1e-6:
+                                    continue
+
+                                h_m: Optional[torch.Tensor] = None
+                                if use_sliced_lm_head and backbone is not None and lm_head is not None:
+                                    with self.apply_adapters(model, adapters, scale=scale):
+                                        if device.type == "cuda":
+                                            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                                h_m = backbone_forward_hidden(
+                                                    backbone, m_chunk, use_cache=False
+                                                )
+                                        else:
+                                            h_m = backbone_forward_hidden(
+                                                backbone, m_chunk, use_cache=False
+                                            )
+                                    if h_m is None:
+                                        use_sliced_lm_head = False
+
+                                if use_sliced_lm_head and h_m is not None and lm_head is not None:
+                                    h_pred = h_m[0, :-1, :]
+                                    t_pred = m_chunk[0, 1:]
+                                    n_tok_m = int(t_pred.shape[0])
+                                    step_s = lm_slice if lm_slice > 0 else max(1, n_tok_m)
+
+                                    # Fast no-grad sliced CE to evaluate exact per-token loss & habituation gate
+                                    ce_parts: List[torch.Tensor] = []
+                                    with torch.no_grad():
+                                        for rs in range(0, n_tok_m, step_s):
+                                            re = min(n_tok_m, rs + step_s)
+                                            if device.type == "cuda":
+                                                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                                    logits_s = project_lm_head_slice(
+                                                        lm_head, h_pred[rs:re], softcap=softcap
+                                                    )
+                                            else:
+                                                logits_s = project_lm_head_slice(
+                                                    lm_head, h_pred[rs:re], softcap=softcap
+                                                )
+                                            targets_s = t_pred[rs:re].clamp(0, logits_s.shape[-1] - 1)
+                                            ce_parts.append(
+                                                F.cross_entropy(
+                                                    logits_s.float(), targets_s, reduction="none"
+                                                )
+                                            )
+                                            del logits_s
+                                    ce_m = torch.cat(ce_parts, dim=0)
+                                    del ce_parts
+
+                                    if m_w is not None:
+                                        w_sum_m = float(m_w.sum().clamp(min=1.0).item())
+                                        m_nll = float(((ce_m * m_w).sum().item()) / w_sum_m)
+                                    else:
+                                        w_sum_m = float(n_tok_m)
+                                        m_nll = float(ce_m.mean().item())
+                                    micro_nll_num += m_nll * w_sum_m
+                                    micro_nll_den += w_sum_m
+
+                                    # Skip backward immediately on low-surprisal habituated micro-chunk
+                                    if m_nll < hab_skip_nll:
+                                        del h_m, h_pred, ce_m
+                                        continue
+
+                                    hab_tok = torch.sigmoid((ce_m - hab_tok_nll) / 0.25)
+                                    eff_w = (m_w * hab_tok) if m_w is not None else hab_tok
+                                    denom = eff_w.sum().clamp(min=1.0) * float(n_micro)
+
+                                    # Exact micro-sliced LM-head backward: never materialize [T, V] FP32
+                                    grad_h = torch.empty_like(h_pred)
+                                    for rs in range(0, n_tok_m, step_s):
+                                        re = min(n_tok_m, rs + step_s)
+                                        h_s = h_pred[rs:re].detach().requires_grad_(True)
+                                        if device.type == "cuda":
+                                            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                                logits_s = project_lm_head_slice(
+                                                    lm_head, h_s, softcap=softcap
+                                                )
+                                        else:
+                                            logits_s = project_lm_head_slice(
+                                                lm_head, h_s, softcap=softcap
+                                            )
+                                        targets_s = t_pred[rs:re].clamp(0, logits_s.shape[-1] - 1)
+                                        ce_s = F.cross_entropy(
+                                            logits_s.float(), targets_s, reduction="none"
+                                        )
+                                        loss_s = (ce_s * eff_w[rs:re]).sum() / denom
+                                        g_s = torch.autograd.grad(loss_s, h_s)[0]
+                                        grad_h[rs:re] = g_s.to(dtype=h_pred.dtype)
+                                        del h_s, logits_s, ce_s, loss_s, g_s
+
+                                    if h_pred.requires_grad:
+                                        h_pred.backward(grad_h)
+                                    del h_m, h_pred, grad_h, ce_m, hab_tok, eff_w
+                                    micro_backward_ran += 1
+                                    micro_flops += estimate_ttt_step_flops(model, m_len, n_lora_p)
+                                else:
+                                    with self.apply_adapters(model, adapters, scale=scale):
+                                        if device.type == "cuda":
+                                            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                                logits, _, _ = model_forward(
+                                                    model, m_chunk, past_kv=None, pos_offset=0, use_cache=False
+                                                )
+                                        else:
+                                            logits, _, _ = model_forward(
+                                                model, m_chunk, past_kv=None, pos_offset=0, use_cache=False
+                                            )
+                                    targets = m_chunk[0, 1:].clamp(0, logits.shape[-1] - 1)
+                                    ce_per_tok = F.cross_entropy(
+                                        logits[0, :-1, :].float(),
+                                        targets,
+                                        reduction="none",
+                                    )
+                                    if m_w is not None:
+                                        w_sum_m = float(m_w.sum().clamp(min=1.0).item())
+                                        m_nll = float(((ce_per_tok.detach() * m_w).sum().item()) / w_sum_m)
+                                    else:
+                                        w_sum_m = float(targets.shape[0])
+                                        m_nll = float(ce_per_tok.detach().mean().item())
+                                    micro_nll_num += m_nll * w_sum_m
+                                    micro_nll_den += w_sum_m
+
+                                    if m_nll < hab_skip_nll:
+                                        del logits, ce_per_tok
+                                        continue
+
+                                    hab_tok = torch.sigmoid((ce_per_tok.detach() - hab_tok_nll) / 0.25)
+                                    eff_w = (m_w * hab_tok) if m_w is not None else hab_tok
+                                    loss = (ce_per_tok * eff_w).sum() / (eff_w.sum().clamp(min=1.0) * float(n_micro))
+                                    loss.backward()
+                                    del logits, ce_per_tok, hab_tok, eff_w, loss
+                                    micro_backward_ran += 1
+                                    micro_flops += estimate_ttt_step_flops(model, m_len, n_lora_p)
+
+                            if micro_backward_ran == 0:
                                 chunks_habituated += 1
-                                del logits, ce_per_tok
                                 break
 
-                            # Token-level surprisal habituation gate (damps predictable boilerplate tokens)
-                            hab_tok = torch.sigmoid((ce_per_tok.detach() - hab_tok_nll) / 0.25)
-                            eff_w = (w_chunk * hab_tok) if w_chunk is not None else hab_tok
-                            loss = (ce_per_tok * eff_w).sum() / eff_w.sum().clamp(min=1.0)
-
+                            chunk_nll = micro_nll_num / max(1.0, micro_nll_den)
                             # Modulate AdamW LR so low-loss / repetitive chunks cannot bypass scaling via sign(g)
                             loss_gate = max(0.05, min(1.0, (chunk_nll - hab_skip_nll) / 1.15))
                             step_lr = eff_lr * loss_gate * novelty_scale
                             for pg in opt.param_groups:
                                 pg["lr"] = step_lr
 
-                            loss.backward()
                             torch.nn.utils.clip_grad_norm_(lora_params, float(self.config.ttt_grad_clip))
                             opt.step()
                             c_cnt, _ = clamp_adapters_trust_region(
                                 adapters, scale=scale, max_norm=trust_region_max_norm
                             )
                             trust_clamps += c_cnt
-                            del logits, ce_per_tok, hab_tok, eff_w, loss
 
-                            total_flops += estimate_ttt_step_flops(model, c_len, n_lora_p)
+                            total_flops += micro_flops
                             steps_run += 1
 
                         pos = c_end
             finally:
+                opt.zero_grad(set_to_none=True)
+                del opt
                 if input_grad_handle is not None:
                     input_grad_handle.remove()
                 for p, rg in zip(model.parameters(), prev_req_grad):

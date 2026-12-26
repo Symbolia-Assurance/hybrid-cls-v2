@@ -29,7 +29,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import CLSV2Config
-from .model_compat import estimate_chunk_forward_flops, infer_vocab_size, model_forward
+from .model_compat import (
+    backbone_forward_hidden,
+    estimate_chunk_forward_flops,
+    infer_vocab_size,
+    model_forward,
+    project_lm_head_slice,
+    resolve_backbone_and_lm_head,
+)
 
 LN2 = math.log(2.0)
 
@@ -1035,6 +1042,9 @@ class AmbientSurprisalRouter:
         chunk_size = max(16, int(cfg.chunk_size))
         overlap = min(int(cfg.chunk_overlap), chunk_size // 2)
         stride = max(1, chunk_size - overlap)
+        lm_slice = int(getattr(cfg, "lm_head_chunk_size", 128))
+        backbone, lm_head, softcap = resolve_backbone_and_lm_head(model)
+        use_sliced_lm_head = backbone is not None and lm_head is not None and lm_slice > 0
 
         total_flops = 0.0
         hidden_sum: Optional[torch.Tensor] = None
@@ -1047,8 +1057,29 @@ class AmbientSurprisalRouter:
             chunk = token_ids[:, c_start:c_end]
             c_len = int(chunk.shape[1])
 
-            if device.type == "cuda":
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            logits: Optional[torch.Tensor] = None
+            last_h: Optional[torch.Tensor] = None
+            if use_sliced_lm_head and backbone is not None:
+                if device.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        last_h = backbone_forward_hidden(backbone, chunk, use_cache=False)
+                else:
+                    last_h = backbone_forward_hidden(backbone, chunk, use_cache=False)
+                if last_h is None:
+                    use_sliced_lm_head = False
+
+            if not use_sliced_lm_head:
+                if device.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        logits, _, last_h = model_forward(
+                            model,
+                            chunk,
+                            past_kv=None,
+                            pos_offset=0,
+                            use_cache=False,
+                            return_hidden=collect_hidden_summary,
+                        )
+                else:
                     logits, _, last_h = model_forward(
                         model,
                         chunk,
@@ -1057,54 +1088,69 @@ class AmbientSurprisalRouter:
                         use_cache=False,
                         return_hidden=collect_hidden_summary,
                     )
-            else:
-                logits, _, last_h = model_forward(
-                    model,
-                    chunk,
-                    past_kv=None,
-                    pos_offset=0,
-                    use_cache=False,
-                    return_hidden=collect_hidden_summary,
-                )
             total_flops += estimate_chunk_forward_flops(model, c_len, lora_params=0)
 
             if c_len > 1:
-                log_probs = F.log_softmax(logits[0, :-1, :].float(), dim=-1)
-                probs = log_probs.exp()
-                targets = chunk[0, 1:].clamp(0, logits.shape[-1] - 1)
                 write_start = max(pos, c_start + 1)
                 local_start = write_start - (c_start + 1)
                 local_end = c_end - (c_start + 1)
+                n_pred = local_end - local_start
+                step_s = lm_slice if lm_slice > 0 else max(1, n_pred)
 
-                if use_intrinsic:
-                    st = compute_distribution_salience(
-                        probs=probs,
-                        target_ids=targets,
-                        config=self.semantic_extractor.config,
-                        log_probs=log_probs,
-                    )
-                    ef = estimate_salience_extra_flops(
-                        c_len - 1, int(logits.shape[-1]), topk=self.semantic_extractor.config.topk
-                    )
-                    extra_salience_flops += ef
-                    total_flops += ef
-                    surprisal[write_start:c_end] = st["surprisal_bits"][local_start:local_end]
-                    entropy[write_start:c_end] = st["entropy_bits"][local_start:local_end]
-                    intr_m2[write_start:c_end] = st["top2_mass"][local_start:local_end].cpu()
-                    intr_mk[write_start:c_end] = st["topk_mass"][local_start:local_end].cpu()
-                    intr_fbi[write_start:c_end] = st["bimodal_fork"][local_start:local_end].cpu()
-                    intr_fol[write_start:c_end] = st["oligomodal_fork"][local_start:local_end].cpu()
-                    intr_fork[write_start:c_end] = st["raw_fork_score"][local_start:local_end].cpu()
-                    intr_viol[write_start:c_end] = st["raw_violation_ratio"][local_start:local_end].cpu()
-                    del st
-                else:
-                    ent_chunk = (-(probs * log_probs).sum(dim=-1)).clamp(min=0.0) / LN2
-                    surp_chunk = -log_probs.gather(1, targets.unsqueeze(1)).squeeze(1) / LN2
-                    surprisal[write_start:c_end] = surp_chunk[local_start:local_end]
-                    entropy[write_start:c_end] = ent_chunk[local_start:local_end]
-                    del ent_chunk, surp_chunk
-                del log_probs, probs
-            del logits
+                for rel_s in range(0, n_pred, step_s):
+                    rel_e = min(n_pred, rel_s + step_s)
+                    s_idx = local_start + rel_s
+                    e_idx = local_start + rel_e
+                    if use_sliced_lm_head and last_h is not None and lm_head is not None:
+                        if device.type == "cuda":
+                            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                logits_s = project_lm_head_slice(
+                                    lm_head, last_h[0, s_idx:e_idx, :], softcap=softcap
+                                )
+                        else:
+                            logits_s = project_lm_head_slice(
+                                lm_head, last_h[0, s_idx:e_idx, :], softcap=softcap
+                            )
+                    else:
+                        assert logits is not None
+                        logits_s = logits[0, s_idx:e_idx, :]
+
+                    log_probs_s = F.log_softmax(logits_s.float(), dim=-1)
+                    probs_s = log_probs_s.exp()
+                    targets_s = chunk[0, s_idx + 1 : e_idx + 1].clamp(0, logits_s.shape[-1] - 1)
+                    w_s = write_start + rel_s
+                    w_e = write_start + rel_e
+
+                    if use_intrinsic:
+                        st = compute_distribution_salience(
+                            probs=probs_s,
+                            target_ids=targets_s,
+                            config=self.semantic_extractor.config,
+                            log_probs=log_probs_s,
+                        )
+                        ef = estimate_salience_extra_flops(
+                            rel_e - rel_s, int(logits_s.shape[-1]), topk=self.semantic_extractor.config.topk
+                        )
+                        extra_salience_flops += ef
+                        total_flops += ef
+                        surprisal[w_s:w_e] = st["surprisal_bits"]
+                        entropy[w_s:w_e] = st["entropy_bits"]
+                        intr_m2[w_s:w_e] = st["top2_mass"].cpu()
+                        intr_mk[w_s:w_e] = st["topk_mass"].cpu()
+                        intr_fbi[w_s:w_e] = st["bimodal_fork"].cpu()
+                        intr_fol[w_s:w_e] = st["oligomodal_fork"].cpu()
+                        intr_fork[w_s:w_e] = st["raw_fork_score"].cpu()
+                        intr_viol[w_s:w_e] = st["raw_violation_ratio"].cpu()
+                        del st
+                    else:
+                        ent_s = (-(probs_s * log_probs_s).sum(dim=-1)).clamp(min=0.0) / LN2
+                        surp_s = -log_probs_s.gather(1, targets_s.unsqueeze(1)).squeeze(1) / LN2
+                        surprisal[w_s:w_e] = surp_s
+                        entropy[w_s:w_e] = ent_s
+                        del ent_s, surp_s
+                    del logits_s, log_probs_s, probs_s
+            if logits is not None:
+                del logits
 
             if collect_hidden_summary and last_h is not None:
                 local_h_start = pos - c_start

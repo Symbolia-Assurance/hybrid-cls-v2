@@ -92,6 +92,94 @@ def estimate_ttt_step_flops(model: nn.Module, chunk_len: int, lora_params: int) 
     return fwd + bwd_base + bwd_lora
 
 
+def resolve_backbone_and_lm_head(
+    model: nn.Module,
+) -> Tuple[Optional[nn.Module], Optional[nn.Module], Optional[float]]:
+    """Resolve `(backbone, lm_head, final_logit_softcapping)` for micro-sliced LM-head execution.
+
+    Avoids materializing giant `[1, chunk_size, vocab_size]` FP32 logits tensors (e.g. ~4 GiB
+    on 248k-vocab 35B models) during Stage-1 routing and Stage-2 Online-TTT without adding any
+    recomputation overhead. Returns `(None, None, None)` for custom/non-standard models so
+    callers fall back seamlessly to `model_forward()`.
+    """
+    if hasattr(model, "forward_with_kv"):
+        return None, None, None
+
+    target = model
+    # Unwrap PEFT outer container if base_model.model exposes standard CausalLM structure
+    bm = getattr(target, "base_model", None)
+    if bm is not None and isinstance(getattr(bm, "model", None), nn.Module):
+        target = bm.model
+
+    lm_head: Optional[nn.Module] = None
+    if hasattr(target, "get_output_embeddings"):
+        try:
+            cand = target.get_output_embeddings()
+            if isinstance(cand, nn.Module):
+                lm_head = cand
+        except Exception:
+            lm_head = None
+    if lm_head is None:
+        cand = getattr(target, "lm_head", None)
+        if isinstance(cand, nn.Module):
+            lm_head = cand
+    if lm_head is None:
+        return None, None, None
+
+    backbone: Optional[nn.Module] = None
+    for attr in ("model", "transformer", "backbone", "decoder"):
+        cand_b = getattr(target, attr, None)
+        if isinstance(cand_b, nn.Module) and cand_b is not lm_head:
+            backbone = cand_b
+            break
+    if backbone is None:
+        return None, None, None
+
+    cfg = _unwrap_text_config(getattr(target, "config", None))
+    softcap = getattr(cfg, "final_logit_softcapping", None) if cfg is not None else None
+    softcap_f = float(softcap) if isinstance(softcap, (int, float)) and softcap > 0 else None
+    return backbone, lm_head, softcap_f
+
+
+def backbone_forward_hidden(
+    backbone: nn.Module,
+    input_ids: torch.Tensor,
+    use_cache: bool = False,
+) -> Optional[torch.Tensor]:
+    """Run a resolved HF backbone and return `last_hidden_state` `[B, T, D]`, or `None` if unsupported."""
+    try:
+        out = backbone(input_ids=input_ids, use_cache=bool(use_cache))
+    except TypeError:
+        try:
+            out = backbone(input_ids)
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+    h = getattr(out, "last_hidden_state", None)
+    if h is None and isinstance(out, tuple) and len(out) > 0 and isinstance(out[0], torch.Tensor):
+        h = out[0]
+    if not isinstance(h, torch.Tensor) or h.ndim != 3:
+        return None
+    return h
+
+
+def project_lm_head_slice(
+    lm_head: nn.Module,
+    hidden_slice: torch.Tensor,
+    softcap: Optional[float] = None,
+) -> torch.Tensor:
+    """Project a `[..., D]` hidden slice through `lm_head` with optional logit softcapping."""
+    w = getattr(lm_head, "weight", None)
+    if isinstance(w, torch.Tensor) and w.is_floating_point() and hidden_slice.dtype != w.dtype:
+        hidden_slice = hidden_slice.to(dtype=w.dtype)
+    logits = lm_head(hidden_slice)
+    if softcap is not None and softcap > 0.0:
+        logits = softcap * torch.tanh(logits / softcap)
+    return logits
+
+
 def model_forward(
     model: nn.Module,
     input_ids: torch.Tensor,

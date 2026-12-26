@@ -3130,6 +3130,8 @@ def run_suite_f_neocortex_ablation(
                 ttt_steps=int(ttt_steps_k),
                 chunk_size=int(base_cls_cfg.chunk_size),
                 chunk_overlap=int(base_cls_cfg.chunk_overlap),
+                ttt_micro_chunk_size=int(base_cls_cfg.ttt_micro_chunk_size),
+                lm_head_chunk_size=int(base_cls_cfg.lm_head_chunk_size),
                 session_cache_kv=True,
                 kv_quant_bits=int(base_cls_cfg.kv_quant_bits),
                 max_hippocampus_tokens=int(max_hip_k),
@@ -3407,6 +3409,8 @@ def run_benchmark_suite(args: argparse.Namespace) -> Dict[str, Any]:
         ttt_steps=int(args.ttt_steps),
         chunk_size=chunk_size,
         chunk_overlap=64 if salience_mode == "intrinsic" else 32,
+        ttt_micro_chunk_size=int(args.ttt_micro_chunk_size),
+        lm_head_chunk_size=int(args.lm_head_chunk_size),
         session_cache_kv=True,
         kv_quant_bits=int(args.kv_quant_bits),
     )
@@ -3622,6 +3626,8 @@ def run_benchmark_suite(args: argparse.Namespace) -> Dict[str, Any]:
             "salience_mode": str(cls_cfg.salience_mode),
             "zero_regex_enforced": bool(cls_cfg.salience_mode == "intrinsic"),
             "chunk_size": int(cls_cfg.chunk_size),
+            "ttt_micro_chunk_size": int(cls_cfg.ttt_micro_chunk_size),
+            "lm_head_chunk_size": int(cls_cfg.lm_head_chunk_size),
             "ttt_steps": int(cls_cfg.ttt_steps),
             "kv_quant_bits": int(cls_cfg.kv_quant_bits),
             "max_hippocampus_tokens": int(cls_cfg.max_hippocampus_tokens),
@@ -3693,6 +3699,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--budget-bytes", type=int, default=DEFAULT_BUDGET_BYTES)
     p.add_argument("--chunk-size", type=int, default=None)
+    p.add_argument(
+        "--ttt-micro-chunk-size",
+        type=int,
+        default=0,
+        help="Optional micro-chunk size for low-VRAM TTT gradient accumulation (0 = full chunk speed; 192 fits 35B prefill in 23.42 GiB)",
+    )
+    p.add_argument("--lm-head-chunk-size", type=int, default=128)
     p.add_argument("--ttt-steps", type=int, default=1)
     p.add_argument("--kv-quant-bits", type=int, choices=(4, 8), default=4)
     p.add_argument("--max-new-tokens", type=int, default=24)
