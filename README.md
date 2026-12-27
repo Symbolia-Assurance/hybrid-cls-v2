@@ -1,4 +1,4 @@
-# HKV-CUDA-L4 + Hybrid CLS-v2: Constant-VRAM NVMe L4 KV-Cache Engine
+Constant-VRAM NVMe L4 KV-Cache Engine
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
