@@ -13,7 +13,7 @@ It builds on the NVMe L4 paging architecture pioneered in Ash Hart's MIT-license
 
 ## How It Works
 
-Think of the architecture as a simple, lossless 4-tier office — **VRAM is the desk, NVMe L4 is the filing cabinet, an optional cold DB is the back room, and post-training just accelerates pulling the right pages onto the desk**:
+Think of the architecture as a simple, lossless 4-tier office: **VRAM is the desk, NVMe L4 is the filing cabinet, an optional cold DB is the back room, and post-training just accelerates pulling the right pages onto the desk**:
 
 - **The Desk (VRAM — `~109 MiB` flat active state):** Holds only what the model needs *right now* — the running linear summary (`SSM`), hot-pinned high-salience lines, the recent tail, and the active pages pulled for the current query (plus an optional bounded shared page cache across concurrent requests). Idle repos take **`0 B`** of GPU memory.
 - **The Filing Cabinet (NVMe L4 — `O_DIRECT`, `0 B` host RAM):** Stores exact `int8` pages of the codebase on local SSD, indexed by Qwen4's native `QSAIndexer` + Level-2 `DC-Box` Super-Boxes. Edits use Git-style `update_diff()` — old file pages are masked to `-inf` and only the changed files are appended (up to `116×` faster, `0%` stale ghosting).
