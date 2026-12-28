@@ -1,35 +1,57 @@
-# HKV-CUDA-L4 + Hybrid CLS-v2: Constant-VRAM NVMe L4 KV-Cache Engine
+# HKV-CUDA-L4 + Hybrid CLS-v2: Constant-VRAM NVMe L4 KV-Cache & Single-L40S `128K` Serving Engine
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![PyTorch 2.2+](https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C.svg)](pyproject.toml)
 [![Triton 3.x](https://img.shields.io/badge/Triton-3.x-76B900.svg)](hkv_cuda_l4/triton_dequant.py)
 
-`hkv_cuda_l4` is a PyTorch + Triton + Linux `O_DIRECT` NVMe L4 KV-cache engine for hybrid linear/full-attention LLMs (`Qwen4-35B-A3B-TableFree`). It holds active GPU state flat at **`~109 MiB`** (`20.86 GiB` steady query peak VRAM from `16k` to `133k` tokens) and `0` permanent host RAM, with zero retraining and zero backpropagation during prefill.
+`hkv_cuda_l4` is a PyTorch + Triton + Linux `O_DIRECT` NVMe L4 KV-cache and high-throughput `vLLM v1` serving toolkit for hybrid linear/full-attention LLMs (`Qwen4-35B-A3B-TableFree`). It pairs a **constant-VRAM `O(1)` NVMe L4 persistence layer** (`0 B` idle GPU VRAM, `~109 MiB` flat active GPU state from `16K` to `133K`, `0 B` permanent host RAM, `O(|diff|)` file-aligned updates) with **zero-fork single-GPU L40S serving primitives** (`build_bounded_dflash2_draft_overlay()`, `build_static_prefix_prime_payload()`, and HMAC-signed `HKVvLLMConnector`) reaching **`1,371.65 tok/s` (`B=32`) and `169.2 ms` reading / `202.8 ms` blended `B=1` p50 at full `128K` context on one 48 GB NVIDIA L40S**.
 
-It builds on the NVMe L4 paging architecture pioneered in Ash Hart's MIT-licensed [HorizonKV (HKV)](https://github.com/ashhart/HKV), adding Linux `O_DIRECT` + Triton CUDA kernels, file-aligned `O(|diff|)` `update_diff()` tombstoning, multi-tenant HMAC isolation, and pluggable pre-prefill neurosymbolic compaction. The earlier `v0.6.x` `hybrid_cls_v2/` package remains in the repository for backwards compatibility.
+It builds on the NVMe L4 paging architecture pioneered in Ash Hart's MIT-licensed [HorizonKV (HKV)](https://github.com/ashhart/HKV), adding Linux `O_DIRECT` + Triton CUDA kernels, file-aligned `O(|diff|)` `update_diff()` tombstoning, multi-tenant HMAC + monotonic AES-256-GCM isolation, bounded-RoPE DFlash 2 + ReplaySSM serving helpers, and pluggable pre-prefill compaction. The earlier `v0.6.x` `hybrid_cls_v2/` package remains in the repository for backwards compatibility.
 
 ---
 
-## How It Works
+## Converged Architecture: The 4-Tier Office
 
-Think of the architecture as a simple, lossless 4-tier office — **VRAM is the desk, NVMe L4 is the filing cabinet, an optional cold DB is the back room, and post-training just accelerates pulling the right pages onto the desk**:
+Rather than asking lossy fast weights to *replace* exact context, our converged architecture separates **hot execution**, **lossless `O(1)` NVMe storage**, **cold noise pointers**, and **fail-closed prefetching** — with **zero base-model retraining** and **zero backpropagation during prefill**:
 
-- **The Desk (VRAM — `~109 MiB` flat active state):** Holds only what the model needs *right now* — the running linear summary (`SSM`), hot-pinned high-salience lines, the recent tail, and the active pages pulled for the current query (plus an optional bounded shared page cache across concurrent requests). Idle repos take **`0 B`** of GPU memory.
-- **The Filing Cabinet (NVMe L4 — `O_DIRECT`, `0 B` host RAM):** Stores exact `int8` pages of the codebase on local SSD, indexed by Qwen4's native `QSAIndexer` + Level-2 `DC-Box` Super-Boxes. Edits use Git-style `update_diff()` — old file pages are masked to `-inf` and only the changed files are appended (up to `116×` faster, `0%` stale ghosting).
-- **The Back Room (Optional Cold DB):** High-entropy noise (base64 blobs, hex walls, minified bundles) is shed upfront into a compact `# L<line>: [noise_shed:... sha256=...]` pointer. Storing those raw bytes in a content-addressed cold store avoids the `~2,700×` text-to-KV expansion while still letting a tool call pull the exact bytes back on demand — zero information lost.
-- **The Neocortex (Optional Post-Training & Prefetch Accelerator):** Post-training freezes the base model and trains only a tiny `~0.03%` projection to pull the right pages onto the desk earlier (3-layer-ahead async NVMe prefetch + local GPU page reselection) and sharper (`top_k: 512 → 64–128` plus optional `<= 16 MiB` fast-weight residual to cut NVMe transfer `4×–8×`). Crucially, the engine stays **fail-closed**: whenever lookahead misses a must-have block or a dense query needs more context, it falls back cleanly to exact synchronous `O_DIRECT` fetch, adaptive tail-mass widening (`64 → 128 → 256 → 512`), or a back-room cold lookup rather than guessing.
+- **The Desk (VRAM — Hot Execution):**
+  - *Standalone NVMe `O(1)` mode:* Holds only **`~109 MiB` flat active GPU state** (`16K → 133K`) — the `61.88 MiB` linear Gated DeltaNet SSM state, hot-pinned lines, recent tail, and current query pages. Idle stored repos take **`0 B`** of GPU memory.
+  - *Compiled `vLLM v1` `128K` serving mode (1× 48 GB L40S):* Combines Online `MXFP4` Marlin routed experts + `FP8` linears (`35.15 → 21.09 GiB` weights), **bounded `128K` DFlash 2 (`K=7`) RoPE** (`4,096 → 256 MiB` via `build_bounded_dflash2_draft_overlay()`), **Triton `ReplaySSM`** (`16.17 → 2.38 GiB` speculative DeltaNet state), and **zero-fork 1-token static-prefix priming** (`build_static_prefix_prime_payload()`) — leaving **`18.19 GiB` of live KV cache** (`444,188` tokens) with FULL CUDA graphs and **`0.0 MiB` cycle-2 VRAM drift**.
+- **The Filing Cabinet (NVMe L4 — `O_DIRECT`, `0 B` Host RAM):** Stores exact `int8` KV blocks on local NVMe (`4 KiB`-aligned, extent-coalesced up to `256 KiB`), indexed by Qwen4's native `QSAIndexer` + exact contiguous scan / signed-weight Level-2 `DC-Box` Super-Boxes and 1-read `hot_state.bin` cold open (`1,480 → 1` read). Codebase edits use Git-style `update_diff()` — old file blocks are masked to `-inf` before `topk` and only changed files append into child delta segments (`116×–220×` faster, `0%` stale ghosting, immutable parent files), protected by HMAC-signed `kv_transfer_params` and monotonic AES-256-GCM AEAD with `< 1 µs` crypto-shredding.
+- **The Back Room (Optional Cold DB):** High-entropy noise (base64 blobs, hex walls, minified bundles) can be shed upfront (`AmbientNoiseCompactor`, `PythonLockfileASTCompactor`) into compact `# L<line>: [noise_shed:... sha256=...]` pointers so raw bytes stay fetchable on demand without `~2,700×` text-to-KV bloat.
+- **The Prefetcher (Zero-Retraining Adaptive Widening + Optional 13s Lookahead):** Frozen, unmodified 35B `Qwen4-35B-A3B` already achieves **`KL = 0.0498` at `top_k = 64`** (`8×` less NVMe transfer) via zero-retraining adaptive tail-mass widening (`64 → 128 → 256 → 512`) — so no indexer sharpener or fast-weight residual is needed. The only optional post-training freezes the base model (`0` base grads) and trains a tiny `0.054%` (`20.97 MiB` fp16) 3-layer-ahead lookahead projection for `13 s` (`53.4% → 99.5%` witness block coverage). Crucially, the engine stays **fail-closed**: any lookahead miss or dense query falls back cleanly to exact synchronous `O_DIRECT` fetch, adaptive widening up to `512`, or a back-room lookup rather than guessing.
+
+---
+
+## Live 35B Single-L40S `128K` Serving Benchmarks (`v1.3.1`, Stock `vLLM 0.36.0rc1`)
+
+Measured live on **one 48 GB NVIDIA L40S** (`Qwen4-35B-A3B-TableFree`, `131,072` max context, `enable_thinking=False`, structured JSON schema outputs, `496/496` OK, `100%` schema-valid, **`0` false holds**, **`0` errors**).
+Raw sanitized receipt: [`benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json`](benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json).
+
+| Concurrency | FP8 Baseline (`16K`/`128K`) | Online `MXFP4` + `DFlash 2` + `ReplaySSM` (`128K`) | **`+ 1-Tok Static-Prefix Prime` (`128K`, Stock vLLM)** | Speedup vs. FP8 | Cache Hits (`Reading` / `Proof`) |
+|---|---:|---:|---:|---:|---|
+| **`B=1` p50** | `391.1 ms` | `238.9 ms` | **`202.8 ms`** *(Reading: **`169.2 ms`**)* | **`1.93×`** *(Reading `2.31×`)* | `5,632` (`89.0%` / `92.7%`) |
+| **`B=8`** | `248 tok/s` | `423.0 tok/s` | **`631.9 tok/s`** (`337.1 ms` p50) | **`2.55×`** | `11,264` (`89.5%` / `92.6%`) |
+| **`B=16`** | `341 tok/s` | `661.1 tok/s` | **`985.6 tok/s`** (`430.3 ms` p50) | **`2.89×`** | `22,528` (`89.4%` / `92.6%`) |
+| **`B=32` Peak** | `391.7 tok/s` | `817.5 tok/s` | **`1,371.65 tok/s`** (`662.0 ms` p50) | **`3.50×`** | **`45,056 / 45,056` (`100.0%` oracle)** |
+| **`B=64`** | — | `771.7 tok/s` | **`1,071.6 tok/s`** | — | `58,496` |
+
+- **Why the 1-token static-prefix prime gives `+67.8%` live `B=32` throughput with zero vLLM patches:** On hybrid DeltaNet/Mamba models, stock vLLM publishes a recurrent prefix checkpoint only at `floor((total_prompt_tokens - 1) / 64) * 64`. When a dynamic per-query suffix crosses the next 64-token boundary, sibling queries over the same static document/repo get `0%` recurrent hits. Sending one `max_tokens=1` prime via `build_static_prefix_prime_payload()` (`~125 ms` one-time cost) aligns stock vLLM's recurrent checkpoint to the exact end of the static prefix — verified in the same run's matched `c1` primed (`1,371.65 tok/s`) vs. `c2` post-eviction unprimed (`836.98 tok/s`) comparison (**`1.64×`** same-server A/B gain).
+- **Zero-leak 2-cycle VRAM soak:** `40,909 MiB` (cold) → `41,485` (warmup) → `42,001` (one-time `+512 MiB` `B=32` workspace) → **`42,001.0 → 42,001.0 MiB` (`0.0 MiB` drift)** across `c1 B=64` and all `248` requests of Cycle 2 (`B=1..64`).
+
+---
+
+## Standalone `HKV-CUDA-L4` NVMe L4 Architecture & Memory Breakdown
 
 Stock `Qwen4-35B-A3B` has 30 constant-memory linear layers (Gated DeltaNet) and 10 full-attention layers equipped with a built-in `QSAIndexer` (top `512` 4-token blocks per query). `hkv_cuda_l4` wraps only those 10 full-attention layers in four parts:
 
-1. **4 KiB-aligned `O_DIRECT` NVMe L4 store & 1-read `hot_state.bin` (`nvme_store.py`, `superbox.py`, `triton_dequant.py`):** Quantizes each 4-token K/V block to symmetric `int8` (`L{li}.kv`, `4,096 B/block`), compressed `QSAIndexer` keys (`L{li}.idx`, `128 B/block`), and scales + salience (`L{li}.scl`, `64 B/block`). Reads bypass the OS page cache (`O_DIRECT`) via `QD=16` concurrent `os.pread` and dequantize directly into `bf16` via a fused Triton kernel. In `v1.1.0`, `hot_state.bin` packs all layers' hot-pinned + rolling-tail blocks into a single SHA-256/HMAC-sealed sequential file so cold session open takes **1 sequential `O_DIRECT` read** instead of `1,280` scattered 4 KiB reads.
-2. **Native `QSAIndexer` + Level-2 `DC-Box` Super-Boxes (`qwen4_hkv_cuda.py`, `superbox.py`):** Uses Qwen4's frozen `index_qk_proj`, `q_layernorm`/`k_layernorm`, and group-start RoPE to select each token's exact top-512 blocks without softmax dilution. For `S == 1` decode refreshes past `102K` tokens, `v1.1.0` adds immutable per-segment `B=64` Super-Boxes (`.sbox`, `260 B` each = `1.01 MiB/layer` at 1M tokens) using IEEE-754 outward-rounded `fp16` ceiling scales + Higham float32 margins (`0` upper-bound violations, Dual-Channel `UB ∪ Midpoint`, `0` tombstoned blocks selected).
-3. **File-aligned `O(|diff|)` `update_diff()` (`diff_manifest.py`):** Aligns each file to a 4-token block boundary during `prefill_files()`. On edits, `update_diff()` masks old file blocks to `-inf` before `topk`, loads only the `61.9 MiB` linear SSM checkpoint, and prefills only the changed files into child delta segments — leaving parent `.kv`/`.idx`/`.scl`/`.sbox` files immutable with `0%` stale-code ghosting.
-4. **Optional pre-prefill compaction + 3-regime ambient noise gate (`compactor.py`) & multi-tenant isolation (`router_bridge.py`):** Defaults to lossless verbatim source (`compactor=None`); opt-in compactors (`AmbientNoiseCompactor`, `PythonLockfileASTCompactor`, `CompositeCompactor`) shed high-entropy base64 blobs (`min(H0, zlib_bpb) >= 5.5`), long random hex walls, and minified single-line bundles (preserving `±120`-char windows around any crypto/auth/unsafe anchor!) and structurally compact Python/lockfiles (`3×–10×` less prefill and NVMe storage, failing closed to verbatim source on any parse error). Sealed partitions open `O_RDONLY | O_DIRECT` with HMAC-SHA256 manifests and private per-query `QueryDeltaCache` states.
+1. **4 KiB-aligned `O_DIRECT` NVMe L4 store, extent coalescing & 1-read `hot_state.bin` (`nvme_store.py`, `superbox.py`, `triton_dequant.py`):** Quantizes each 4-token K/V block to symmetric `int8` (`L{li}.kv`, `4,096 B/block`), compressed `QSAIndexer` keys (`L{li}.idx`, `128 B/block`), and scales + salience (`L{li}.scl`, `64 B/block`). Reads bypass the OS page cache (`O_DIRECT`) via extent-coalesced `QD=16` concurrent `os.pread` (up to `256 KiB` spans) and dequantize directly in a fused Triton Split-K INT8 GQA FlashDecode kernel. `hot_state.bin` packs all layers' hot-pinned + rolling-tail blocks into one HMAC-sealed sequential read (`1,480 → 1` cold-open reads).
+2. **Native `QSAIndexer`, exact contiguous scan, signed-weight `DC-Box` Super-Boxes & zero-truncation prefill (`qwen4_hkv_cuda.py`, `superbox.py`):** Uses Qwen4's frozen `index_qk_proj`, `q_layernorm`/`k_layernorm`, and group-start RoPE for exact top-k selection with zero-truncation BF16 Tensor-Core disjoint online-softmax prefill (removing the legacy `2,048`-block cap), contiguous single-pass `.idx` scanning up to the `1M`-token crossover, and signed-weight hardened `B=64` Super-Boxes (`.sbox`) with deterministic tie-breaking.
+3. **File-aligned `O(|diff|)` `update_diff()` (`diff_manifest.py`, `qwen4_hkv_cuda.py`):** Aligns each file to a 4-token block boundary during `prefill_files()`. On edits, `update_diff()` masks old file blocks to `-inf` before `topk`, restores the `61.9 MiB` linear SSM checkpoint and live (non-tombstoned) rolling-window K/V blocks, and prefills only changed files into child delta segments — leaving parent `.kv`/`.idx`/`.scl`/`.sbox` files byte-for-byte immutable with `0%` stale-code ghosting.
+4. **Multi-tenant security (`crypto.py`, `vllm_v1_connector.py`, `config.py`, `compactor.py`):** Hardware AES-256-GCM AEAD (monotonic `write_epoch` across rewrites/reopens, `< 1 µs` crypto-shredding), CSPRNG/env `HKV_HMAC_SECRET` (rejects hardcoded legacy keys and `< 16`-byte secrets fail-closed), fail-closed HMAC-signed `kv_transfer_params` (`allow_untrusted_kv_transfer_params=False` default), and optional lossless-fallback pre-prefill compactors (`compactor=None` default).
 
----
-
-## Memory Breakdown (Live 35B `Qwen4-35B-A3B-TableFree`, 4-bit Base, 48 GB L40S)
+### Memory Breakdown (Live 35B `Qwen4-35B-A3B-TableFree`, 4-bit Base, 48 GB L40S)
 
 | Memory Tier | Measured Size | Notes |
 |---|---:|---|
@@ -41,10 +63,10 @@ Stock `Qwen4-35B-A3B` has 30 constant-memory linear layers (Gated DeltaNet) and 
 
 ---
 
-## Live 35B Benchmarks (`Qwen4-35B-A3B-TableFree`, Single 48 GB L40S)
+## Live 35B Standalone `HKV-CUDA-L4` Benchmarks (Single 48 GB L40S)
 
 All runs execute on a single 48 GB NVIDIA L40S + local NVMe SSD (`O_DIRECT=True`, `transformers 5.27.1`, `Triton 3.9.0`, `fla 0.5.1`, `enable_thinking=False`, without compiled `causal_conv1d`/`flash_attn`).
-Raw sanitized receipt: [`benchmarks/results/l40s_hkv_cuda_v100_results.json`](benchmarks/results/l40s_hkv_cuda_v100_results.json).
+Cell-by-cell CI-verified baseline receipt (`scripts/verify_receipts.py`, `73/73` cells): [`benchmarks/results/l40s_hkv_cuda_v100_results.json`](benchmarks/results/l40s_hkv_cuda_v100_results.json).
 
 ### 1. Parity vs. Stock Full KV (`8,300` Tokens, Suite 1)
 
@@ -84,48 +106,11 @@ Four concurrent threads query two distinct tenant partitions over shared `O_RDON
 - `io_errors = 0`, `cross_tenant_bleeds = 0`, **`logit_cosine = 1.000000`** (`max_abs_diff = 0.0` vs. sequential ground truth across all 4 workers).
 - Wrong HMAC key raises `PartitionTamperError` and fails closed (`verdict = "NOT_ESTABLISHED"`).
 
-### 5. `v1.2.0` Production Serving, Encryption & Speculative Decoding Additions
+### 5. `v1.2.0 → v1.3.1` Engineering Milestones (`124/124` Tests Passing)
 
-Built and adversarially verified (`92` tests in `tests/`, `scripts/verify_receipts.py` checking `73/73` README cells automatically in CI):
-
-- **Live 48 GB NVIDIA L40S `v1.2.0` CUDA + Triton 3.9.0 verification ([`benchmarks/results/l40s_hkv_cuda_v120_results.json`](benchmarks/results/l40s_hkv_cuda_v120_results.json)):** Full `tests/test_*.py` suite (`92` tests: `86` executed on CUDA/Triton 3.9.0 + `6` local-README-only skipped) passed in `99.97 s` alongside the live 35B `Qwen4-35B-A3B` 4-suite `O_DIRECT` benchmark: `hot_state.bin` single-read open cut cold session-open NVMe reads **`1,460–1,480 → 1`** (`124.9 → 44.8 ms` at 33k, `127.8 → 72.6 ms` at 133k) while preserving bit-exact `100%` token parity, flat `108.92–109.66 MiB` active GPU VRAM (`0 B` host RAM), `0` tombstoned blocks selected, `0` cross-tenant bleeds, and `0` false holds.
-- **vLLM v1 continuous multi-tenant batching (`vllm_v1_connector.py`):** `HKVvLLMConnector` (`KVConnectorBase_V1`) + atomic HMAC-isolated `HKVSessionRegistry` (`sparse_demand` 16–32× concurrent multi-tenant batching, `paged_restore` prefix-immutable scatter, `indexer_patch_sha256` isolation, single-tenant tamper containment, and `speculative_unverified=True` write refusal).
-- **3-layer-ahead async NVMe prefetch + shared GPU page cache + adaptive widening (`async_prefetch.py`, `shared_page_cache.py`):** MFlashKV-inspired `L - 3 → L` (`0→3, 4→7, …, 36→39`) background `O_DIRECT` prefetch overlapped behind 3 DeltaNet + MoE layers, HMAC-keyed `(partition_id, layer_idx, block_id)` LRU GPU page cache, exact local GPU reselection with fail-closed sync fallback, and zero-retraining adaptive tail-mass widening (`64 → 128 → 256 → 512`).
-- **Live 35B `Qwen4-35B-A3B` Stage 1.5 Lookahead receipt ([`benchmarks/results/l40s_hkv_bw_v120_train_receipt.json`](benchmarks/results/l40s_hkv_bw_v120_train_receipt.json)):** On a single 48 GB L40S (`O_DIRECT=True`), frozen unmodified 35B `Qwen4-35B-A3B` already achieves **`KL = 0.0498`** at `top_k = 64` (`8×` less NVMe transfer), and training only the `0.054%` (`20.97 MiB` fp16) 3-layer-ahead lookahead projection for `13.0 s` (`24` steps, `0` base grads, `0` tombstone leaks) cuts loss **`4.496 → 1.498`**, lifts `Recall@128` **`76.90% → 81.30%`**, and lifts critical witness block coverage **`53.44% → 99.53%`** (`100.0%` steps 23–24).
-- **Per-session AES-256-GCM AEAD + instant crypto-shredding & staggered decode refresh (`crypto.py`, `nvme_store.py`):** HorizonKV v0.3.0-inspired hardware AES-256-GCM (NIST SP 800-38D verified via `cryptography` or zero-dep OpenSSL `libcrypto`), HKDF-SHA256 per-`(partition_id, layer_idx, kind)` subkeys, split `.tag` layout keeping `0%` `.kv` `O_DIRECT` bloat (`0.49%` logical tag overhead), `< 1 µs` key-zeroization crypto-shredding, and `<= 1` layer/step staggered decode refresh.
-- **DFlash 2 block-8 parallel speculative decoding (`speculative_dflash.py`, `benchmarks/bench_dflash2_speculative.py`):** Apache-2.0 DFlash 2 (`block_size=8`, `target_layer_ids=(19, 23, 27, 31, 35)`) bit-exact lossless verification + exact Hybrid DeltaNet SSM & `QueryDeltaCache` rollback (zero ghost state on partial rejection) + vLLM v1 `hc_mix` config helper.
-- **Fused Triton Split-K INT8 GQA FlashDecode & automated receipt verification (`triton_dequant.py`, `scripts/verify_receipts.py`):** Single-pass SRAM int8 KV dequant + online fp32 GQA FlashDecode with `-inf` tombstone masking, plus cell-by-cell README receipt checking in CI.
-
-### 6. `v1.3.0` Pure-`O(1)` NVMe Acceleration, Security Hardening (`#10–#14`) & Bounded-RoPE Serving
-
-Built and adversarially verified (`108` tests in `tests/` + `15` tests in `hybrid_cls_v2/tests/`, `0` failures, `scripts/verify_receipts.py` checking `73/73` cells in CI):
-
-- **4 Pure-`O(1)` NVMe L4 Wins — `2.68×` Faster `133K` Uncached Decode at Flat `109.8 MiB` VRAM ([`benchmarks/results/l40s_hkv_cuda_v130_results.json`](benchmarks/results/l40s_hkv_cuda_v130_results.json)):**
-  1. **Contiguous Extent-Coalesced `O_DIRECT` Reads (`nvme_store.py`):** Coalesces adjacent `4 KiB` block fetches into contiguous extents (up to `256 KiB` / `64` blocks) while keeping `0` extra permanent host RAM or VRAM.
-  2. **Zero-Truncation Disjoint K-Block Online-Softmax Prefill (`qwen4_hkv_cuda.py`):** Removes the old `2,048`-block hard truncation cap with exact tiled online softmax (`q.dtype` Tensor-Core QK/PV GEMMs + FP32 log-sum-exp accumulators) so zero selected blocks are ever silently discarded.
-  3. **Exact Single-Pass Contiguous `.idx` Scan + Signed-Weight Super-Box Certificate Hardening (`superbox.py`, `qwen4_hkv_cuda.py`):** Replaces fragmented Super-Box selection dispatches with a single contiguous index scan up to the Super-Box crossover (`>= 1M` tokens) and fixes signed head-weight upper-bound certificates + deterministic tie-breaking (`0` missed winners against exhaustive scan).
-  4. **Pinned-Memory Zero-Copy Staging + Adaptive Tail-Mass Widening (`32 → 64 → 128 → 256 → 512`):** On live 48 GB NVIDIA L40S (`Qwen4-35B-A3B-TableFree`, `O_DIRECT=True`), `133.3K` `0 MiB` LRU `ri=1` decode jumped **`0.87 → 2.32 tok/s` (`2.68×` vs. `v1.2.0`)**, `0 MiB ri=16` reached **`8.94 tok/s`** (`+28%`), `64 MiB ri=16` reached **`9.27 tok/s`** (`+31%`) at flat **`109.81 MiB` active GPU state** (`20.89 GiB` peak VRAM, **`0 B` RSS drift** at `133.3K`), with Suite 3 `65K update_diff()` at **`420.3 ms` (`219.5×` faster, `0` tombstoned blocks selected, `0` false holds)** and Suite 4 `0` I/O errors / `0` cross-tenant bleeds / `1.000000` cosine.
-- **Security & Correctness Hardening Closing GitHub Issues `#10–#14` (`tests/test_security_and_diff_regressions.py`):**
-  - **Issue `#10` (`qwen4_hkv_cuda.py`):** `update_diff()` now restores live (non-tombstoned) parent `prefill_rolling_k/v` blocks matching the exact `O(1)` sink+tail rolling window policy before prefilling appended/modified files, eliminating stale cross-file attention blindness on incremental appends.
-  - **Issue `#11` (`vllm_v1_connector.py` — CRITICAL):** `HKVvLLMConnector` no longer trusts unsigned client `request.kv_transfer_params` for `(tenant_id, repo_id, commit_sha)` on read or write. Added constant-time HMAC-SHA256 gateway signing (`sign_kv_transfer_params` / `verify_kv_transfer_params_auth` with optional `hkv_auth_exp` TTL), `tenant_identity_resolver` hook, and fail-closed `allow_untrusted_kv_transfer_params=False` default.
-  - **Issue `#12` (`crypto.py`, `nvme_store.py`):** Fixed AES-256-GCM nonce reuse (`write_epoch=0`) on encrypted partition rewrites via monotonic `L4SessionCipher.allocate_write_epoch()` and pre-truncate disk header/manifest epoch scanning.
-  - **Issue `#13` (`hkv_cuda_l4/config.py`, `hybrid_cls_v2/config.py`):** Replaced hardcoded public default HMAC secrets with `HKV_HMAC_SECRET` / `CLSV2_HMAC_KEY` env or per-process 256-bit `os.urandom(32)` CSPRNG defaults, failing closed on legacy hardcoded secrets or keys `< 16` bytes unless explicit dev opt-in is passed.
-  - **Issue `#14` (`hybrid_cls_v2/engine.py`):** Upgraded `CLSV2Register` wire format (`v2`) so `_compute_isolation_tag` authenticates the full header, all 5 length-prefixed blobs (`repo_blob`, `cfg_blob`, `meta_blob`, `neo_blob`, `hip_blob`), and enforces HMAC verification strictly *before* parsing any JSON or constructing `CLSV2Config`.
-- **Bounded-RoPE DFlash 2 Draft Overlay (`speculative_dflash.py`):** Added `build_bounded_dflash2_draft_overlay()` to cap the stock `1,048,576`-position DFlash 2 MRoPE draft table down to the served `max_model_len` (cutting draft RoPE memory from `4,096 MiB` → `64–256 MiB`, `16×–64×` smaller) with fail-closed `max_position_embeddings >= max_model_len` enforcement — enabling single-L40S `128K` `Qwen4-35B-A3B` serving with Online `MXFP4` Marlin + `DFlash 2 (K=7)` + Triton `ReplaySSM` + FULL CUDA graphs (`238.9 ms` `B=1` p50, `817.5 tok/s` at `B=32`, `18.19 GiB` KV cache).
-
-### 7. `v1.3.1` Zero-Fork Hybrid-SSM Static-Prefix Priming (`1,371.65 tok/s` Live on 1× L40S) & BF16 Tensor-Core Prefill
-
-Built and verified live on a single 48 GB NVIDIA L40S (`109` tests in `tests/` + `15` tests in `hybrid_cls_v2/tests/` = `124/124` PASS, `scripts/verify_receipts.py` `73/73` cells PASS):
-
-- **Zero-vLLM-Fork 1-Token Static-Prefix Priming (`build_static_prefix_prime_payload()` in `vllm_v1_connector.py`):**
-  - On hybrid DeltaNet/Mamba models (`Qwen4-35B-A3B`), stock vLLM publishes a recurrent prefix checkpoint only at `floor((total_prompt_tokens - 1) / 64) * 64`. Whenever a dynamic per-query suffix crosses the next 64-token boundary, that checkpoint includes dynamic tokens — causing sibling queries over the same static document/repo to miss the recurrent cache (`0%` hit rate).
-  - Sending **one `max_tokens=1` static-prefix prime** containing only the `cache_control`-marked static prefix aligns stock vLLM's recurrent + QSA + DFlash checkpoint to the exact end of the static prefix — **zero vLLM source patches, zero soundness risk, strict per-tenant isolation**.
-  - **Live 48 GB L40S receipt (`Qwen4-35B-A3B-TableFree`, stock vLLM `0.36.0rc1`, Online `MXFP4` Marlin + `FP8` linears + bounded `128K` `DFlash 2 (K=7)` + Triton `ReplaySSM` + FULL CUDA graphs; [`benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json`](benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json)):**
-    - **`B=1` p50:** **`202.81 ms`** blended (**`169.19 ms`** reading compiler / `225.63 ms` proof-tree verdict — down from `391.06 ms` FP8 baseline, **`1.93×–2.31×` faster**).
-    - **`B=32` peak throughput:** **`1,371.65 tok/s`** (`662.02 ms` p50, **`+67.8%`** over unprimed `817.49 tok/s`, **`3.50×`** over `391.75 tok/s` FP8 baseline, **`45,056 / 45,056` = `100.0%`** of the theoretical 64-aligned cache oracle).
-    - **2-cycle VRAM soak (`496/496` OK, `100%` schema-valid, `0` false holds, `0` errors):** **`0.0 MiB` cycle-2 VRAM drift** (`42,001.0 → 42,001.0 MiB` across all 248 cycle-2 requests `B=1..64`), plus a matched same-server A/B (`c1` primed `1,371.65 tok/s` vs. `c2` post-eviction unprimed `836.98 tok/s` = **`1.64×`** controlled gain).
-- **Live L40S BF16 Tensor-Core Disjoint Online-Softmax Prefill Receipt ([`benchmarks/results/l40s_hkv_cuda_v131_results.json`](benchmarks/results/l40s_hkv_cuda_v131_results.json)):**
-  - Verified live on 48 GB L40S (`103` Linux CUDA + Triton 3.9.0 tests passing in `90.5 s`): `16.6K` prefill `8.4 s → 7.4 s` (`-11%`), `33.3K` `28.6 s → 22.1 s` (`-23%`), `66.6K` `92.2 s → 72.7 s` (`-21%`), `133.3K` `323.3 s → 264.6 s` (**`-58.7 s`**), flat **`109.1–109.8 MiB`** active GPU state, `0` tombstoned selected, `0` cross-tenant bleeds, `0` false holds.
+- **`v1.3.1` ([`l40s_vllm_mxfp4_dflash2_prime_v131_results.json`](benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json), [`l40s_hkv_cuda_v131_results.json`](benchmarks/results/l40s_hkv_cuda_v131_results.json)):** Exported zero-fork `build_static_prefix_prime_payload()` (`1,371.65 tok/s` `B=32`, `169.19 ms` reading `B=1`, `45,056/45,056` oracle cache hits, `0.0 MiB` cycle-2 VRAM soak on stock vLLM `0.36.0rc1`) + verified live BF16 Tensor-Core disjoint online-softmax prefill (`33K/66K` `-21% to -23%`, `133.3K` `-58.7 s`, `103` Linux CUDA/Triton tests OK).
+- **`v1.3.0` ([`l40s_hkv_cuda_v130_results.json`](benchmarks/results/l40s_hkv_cuda_v130_results.json)):** 4 pure-`O(1)` NVMe L4 wins (`133.3K` `0 MiB` `ri=1` decode **`2.68×` faster** `0.87 → 2.32 tok/s`, `64 MiB ri=16` **`9.27 tok/s`**, `0 B` RSS drift at `133K`, `420.3 ms` `65K update_diff()`, signed-weight Super-Box certificate fix), `build_bounded_dflash2_draft_overlay()`, and security/correctness hardening closing GitHub Issues **`#10–#14`** (`sign_kv_transfer_params` / `verify_kv_transfer_params_auth` fail-closed default, monotonic AES-256-GCM `write_epoch`, CSPRNG/env HMAC secrets, `CLSV2Register` `v2` full-envelope auth before JSON parse, `update_diff()` rolling-window live-block seeding).
+- **`v1.2.0` ([`l40s_hkv_cuda_v120_results.json`](benchmarks/results/l40s_hkv_cuda_v120_results.json), [`l40s_hkv_bw_v120_train_receipt.json`](benchmarks/results/l40s_hkv_bw_v120_train_receipt.json)):** `HKVvLLMConnector` (`KVConnectorBase_V1`), `hot_state.bin` `1,480 → 1` cold-open reads, 3-layer-ahead async prefetch (`13.0 s` Stage 1.5 lookahead `53.4% → 99.5%` witness coverage), shared GPU page cache, AES-256-GCM AEAD + `< 1 µs` crypto-shredding, DFlash 2 exact SSM rollback, and fused Triton Split-K INT8 FlashDecode.
 
 ---
 
@@ -134,11 +119,13 @@ Built and verified live on a single 48 GB NVIDIA L40S (`109` tests in `tests/` +
 ```bash
 pip install -e ".[dev]"
 
-# Pure-stdlib O_DIRECT, HMAC manifest, DC-Box Super-Box, hot_state.bin & 3-regime noise tests (no GPU needed)
-python3 -m unittest tests.test_hkv_cuda_l4.TestPureStdlibAlignmentAndManifest tests.test_hkv_cuda_l4.TestSuperBoxDCBoxAndHotStateV110 -v
+# Full test suite (109 hkv_cuda_l4 tests + 15 hybrid_cls_v2 tests = 124 tests)
+pytest -q
 
-# Full PyTorch + Triton + Toy 4-suite E2E test suite (18 tests)
-python3 -m unittest tests/test_hkv_cuda_l4.py -v
+# Verify every README benchmark cell against raw L40S JSON receipt (73/73 cells)
+python3 -B scripts/verify_receipts.py \
+  --readme README.md \
+  --receipt benchmarks/results/l40s_hkv_cuda_v100_results.json
 ```
 
 ### Reproduce on GPU (`Qwen4-35B-A3B-TableFree`, Linux + Local NVMe)
@@ -157,11 +144,12 @@ python3 benchmarks/bench_l40s_hkv_cuda.py \
 
 ## Minimal Python API
 
+### 1. Persistent `O(1)` NVMe L4 + Incremental `update_diff()`
+
 ```python
 from hkv_cuda_l4 import (
     HKVCudaL4Config,
     NVMeL4BlockStore,
-    PythonLockfileASTCompactor,
     Qwen4HKVCudaEngine,
 )
 
@@ -172,7 +160,7 @@ cfg = HKVCudaL4Config.for_qwen4_35b(
 )
 engine = Qwen4HKVCudaEngine(cfg, store=NVMeL4BlockStore(cfg))
 
-# 1. Prefill files once to NVMe L4 (compactor=None -> lossless; pass a PrePrefillCompactor to pre-compact)
+# 1. Prefill files once to NVMe L4 (compactor=None -> lossless)
 handle = engine.prefill_files(
     model, tokenizer,
     files=[("src/auth/policy.py", policy_v0), ("Cargo.lock", lock_v0)],
@@ -183,7 +171,7 @@ handle = engine.prefill_files(
 # 2. Query with flat ~109 MiB active GPU state
 res = engine.generate(model, handle, query_ids, max_new_tokens=32)
 
-# 3. Incremental O(|diff|) commit update (parent stays immutable; old blocks masked to -inf)
+# 3. Incremental O(|diff|) commit update (parent immutable; old blocks masked to -inf)
 child = engine.update_diff(
     model, tokenizer,
     parent_handle=handle,
@@ -193,14 +181,41 @@ child = engine.update_diff(
 )
 ```
 
+### 2. Single-L40S `vLLM v1` Serving Helpers (Bounded DFlash 2 RoPE, Static-Prefix Priming & Signed Multi-Tenant Routing)
+
+```python
+import os
+from hkv_cuda_l4 import (
+    build_bounded_dflash2_draft_overlay,
+    build_static_prefix_prime_payload,
+    sign_kv_transfer_params,
+)
+
+# 1. Cap stock 1M-position DFlash 2 MRoPE table to 128K (4,096 MiB -> 256 MiB)
+overlay_dir = build_bounded_dflash2_draft_overlay(
+    "/models/RedHatAI--Qwen4-35B-A3B-speculator.dflash2",
+    "/tmp/dflash2_overlay_131072",
+    max_position_embeddings=131072,
+)
+
+# 2. Sign multi-tenant kv_transfer_params server-side (Issue #11 fail-closed default)
+kv_params = sign_kv_transfer_params(
+    os.environ["HKV_HMAC_SECRET"].encode("utf-8"),
+    tenant_id="org", repo_id="repo", commit_sha="sha-1",
+)
+
+# 3. Build a 1-token static-prefix prime once per warm repo (100% 64-aligned cache oracle)
+prime_payload = build_static_prefix_prime_payload(chat_completion_payload)
+```
+
 ---
 
 ## Limitations & Tradeoffs
 
-1. **Uncached decode is NVMe I/O bound:** With `decode_refresh_interval=1` (forcing 10-layer NVMe `pread` on every single generated token), decode runs at `1.9–2.5 tok/s`. With `decode_refresh_interval=16`, decode runs at `8.7–9.1 tok/s` without compiled `causal_conv1d`/`flash_attn`.
-2. **MoE routing jitter on raw 248k-vocab cosine:** On a 40-layer 256-expert NF4 MoE, symmetric `int8` KV quantization flips occasional top-8 expert boundaries (`0.976–0.981` full-vocab cosine, `0.028–0.101` nats KL) while keeping `24/24` (`100%`) bit-exact generated tokens and `5/5` (`100%`) top-1 & verdict parity. Dense non-MoE models (`ToyQwen4HybridLM`) hit `0.999995` cosine (`KL = 1e-6`).
-3. **Architecture scope:** `hkv_cuda_l4` targets hybrid linear + sparse full-attention models (`Qwen4-35B-A3B` with native `QSAIndexer`; JL fallback for models without a native indexer). Best throughput requires local Linux NVMe with `O_DIRECT` plus compiled `causal_conv1d`/`flash_attn`.
-4. **Backwards compatibility:** The earlier `v0.6.1` fixed-`27 MiB` LoRA + salience library (`hybrid_cls_v2/`), paper (`paper.pdf`), and historical receipts remain untouched under `hybrid_cls_v2/` and `benchmarks/results/`.
+1. **Standalone PyTorch NVMe `O_DIRECT` vs. Compiled `vLLM v1` Serving:** Running standalone eager `transformers` decode with `decode_refresh_interval=1` (forcing 10-layer NVMe `pread` every token) is I/O-bound (`2.2–3.3 tok/s`; `9.0–9.3 tok/s` at `ri=16`). Production interactive serving uses compiled `vLLM v1` (`Online MXFP4 Marlin + DFlash 2 + ReplaySSM + static-prefix priming` → `1,371.65 tok/s` `B=32`, `169–203 ms` `B=1`) backed by `HKV-CUDA-L4` for persistent `0 B`-idle-VRAM storage.
+2. **Online `MXFP4` Precision Qualification:** Switching routed experts from FP8 to Online `MXFP4` Marlin frees `+14.06 GiB` HBM on a 48 GB L40S, but represents a distinct numerical baseline — qualify against your task's blind evaluation suite before production cutover (or use `FP8` Hybrid APC `--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint` as a zero-quant-change fallback).
+3. **MoE routing jitter on raw 248k-vocab cosine:** On a 40-layer 256-expert NF4 MoE, symmetric `int8` KV quantization flips occasional top-8 expert boundaries (`0.976–0.981` full-vocab cosine, `0.028–0.101` nats KL) while keeping `24/24` (`100%`) bit-exact generated tokens and `5/5` (`100%`) top-1 & verdict parity. Dense non-MoE models (`ToyQwen4HybridLM`) hit `0.999995` cosine (`KL = 1e-6`).
+4. **Architecture scope & backwards compatibility:** `hkv_cuda_l4` targets hybrid linear + sparse full-attention models (`Qwen4-35B-A3B` with native `QSAIndexer`; JL fallback for models without a native indexer). The earlier `v0.6.1` fixed-`27 MiB` LoRA + salience library (`hybrid_cls_v2/`), paper (`paper.pdf`), and historical receipts remain under `hybrid_cls_v2/` and `benchmarks/results/`.
 
 ---
 
