@@ -1400,6 +1400,13 @@ class HKVvLLMConnectorConfig:
     default_tenant_id: str = "default"
     default_repo_id: str = "default"
     registry_dir: Optional[str] = None
+    # Security (Issue #11): fail closed on caller-controlled OpenAI kv_transfer_params unless
+    # authenticated with server HMAC token (`sign_kv_transfer_params`) or resolved via trusted
+    # server-side `tenant_identity_resolver` / explicit kwargs.
+    allow_untrusted_kv_transfer_params: bool = False
+    tenant_identity_resolver: Optional[Callable[[Any], Optional[Mapping[str, Any]]]] = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_CONNECTOR_MODES:
@@ -1417,6 +1424,9 @@ class HKVvLLMConnectorConfig:
         self.load_hot_state_on_open = bool(self.load_hot_state_on_open)
         self.default_tenant_id = str(self.default_tenant_id)
         self.default_repo_id = str(self.default_repo_id)
+        self.allow_untrusted_kv_transfer_params = bool(self.allow_untrusted_kv_transfer_params)
+        if self.tenant_identity_resolver is not None and not callable(self.tenant_identity_resolver):
+            raise ValueError("tenant_identity_resolver must be callable or None")
         if self.tp_rank < 0:
             raise ValueError(f"tp_rank must be >= 0, got {self.tp_rank}")
         if self.pp_rank < 0:
@@ -1459,11 +1469,22 @@ class HKVvLLMConnectorConfig:
                 "indexer_n_heads",
                 "indexer_topk_blocks",
                 "hot_pinned_max_blocks",
+                "decode_refresh_interval",
                 "use_direct_io",
                 "idx_host_lru_bytes",
                 "io_workers",
                 "sbox_group_size",
                 "enable_hot_state_bundle",
+                "enable_async_prefetch",
+                "prefetch_lookahead_layers",
+                "prefetch_candidate_multiplier",
+                "shared_page_cache_mb",
+                "strict_reselect_sync_fallback",
+                "lookahead_patch_sha256",
+                "adaptive_topk_ladder",
+                "adaptive_tail_mass_threshold",
+                "encrypt_l4",
+                "stagger_decode_refresh",
                 "enable_dflash2_speculative",
                 "dflash2_block_size",
                 "dflash2_target_layer_ids",
@@ -1473,6 +1494,8 @@ class HKVvLLMConnectorConfig:
                     val = extra.pop(k)
                     if k == "hmac_secret" and isinstance(val, str):
                         val = val.encode("utf-8")
+                    elif k in ("adaptive_topk_ladder", "dflash2_target_layer_ids") and isinstance(val, list):
+                        val = tuple(int(x) for x in val)
                     hkv_kwargs[k] = val
             if "nvme_dir" in extra and "nvme_root" not in hkv_kwargs:
                 hkv_kwargs["nvme_root"] = extra.pop("nvme_dir")
@@ -1759,6 +1782,7 @@ class HKVConnectorTelemetry:
     active_pinned_sessions: int = 0
     sessions_saved: int = 0
     paged_tokens_restored: int = 0
+    untrusted_param_refusals: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1769,6 +1793,7 @@ class HKVConnectorTelemetry:
             "tombstone_leaks": int(self.tombstone_leaks),
             "tamper_refusals": int(self.tamper_refusals),
             "indexer_version_mismatches": int(self.indexer_version_mismatches),
+            "untrusted_param_refusals": int(self.untrusted_param_refusals),
             "cache_hits": int(self.cache_hits),
             "cache_misses": int(self.cache_misses),
             "active_readers": int(self.active_readers),
@@ -1841,6 +1866,105 @@ def _extract_request_id(request_or_id: Any) -> str:
         if val is not None:
             return str(val)
     raise TypeError(f"Cannot extract request_id from object of type {type(request_or_id)!r}")
+
+
+def sign_kv_transfer_params(
+    hmac_secret: bytes,
+    *,
+    tenant_id: str,
+    repo_id: str,
+    commit_sha: str,
+    indexer_patch_sha256: str = "",
+    expires_at: Optional[float] = None,
+    extra: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build server-authenticated ``kv_transfer_params`` bound via HMAC-SHA256 (Issue #11 fix).
+
+    Untrusted OpenAI API callers do not possess ``hmac_secret`` and therefore cannot forge or
+    mutate ``tenant_id``, ``repo_id``, ``commit_sha``, or ``indexer_patch_sha256`` to read or
+    overwrite another tenant's NVMe KV-cache partition.
+    """
+    if not isinstance(hmac_secret, (bytes, bytearray)) or len(hmac_secret) == 0:
+        raise ValueError("hmac_secret must be non-empty bytes")
+    tid = str(tenant_id)
+    rid = str(repo_id)
+    csha = str(commit_sha)
+    ipatch = str(indexer_patch_sha256)
+    exp_str = "" if expires_at is None else str(int(expires_at))
+    msg = f"hkv-kv-params-auth-v1|{len(tid)}:{tid}|{len(rid)}:{rid}|{len(csha)}:{csha}|{len(ipatch)}:{ipatch}|{exp_str}".encode(
+        "utf-8"
+    )
+    tok = hmac.new(bytes(hmac_secret), msg, hashlib.sha256).hexdigest()
+    out: Dict[str, Any] = dict(extra) if extra is not None else {}
+    out["tenant_id"] = tid
+    out["repo_id"] = rid
+    out["commit_sha"] = csha
+    out["indexer_patch_sha256"] = ipatch
+    if expires_at is not None:
+        out["hkv_auth_exp"] = int(expires_at)
+    else:
+        out.pop("hkv_auth_exp", None)
+    out["hkv_auth_token"] = tok
+    return out
+
+
+def verify_kv_transfer_params_auth(
+    hmac_secret: bytes,
+    kv_params: Optional[Mapping[str, Any]],
+    *,
+    default_tenant_id: str = "default",
+    default_repo_id: str = "default",
+    default_indexer_patch_sha256: str = "",
+    now: Optional[float] = None,
+) -> bool:
+    """Verify server-signed ``hkv_auth_token`` in ``kv_transfer_params`` in constant time."""
+    if not isinstance(kv_params, Mapping):
+        return False
+    if not isinstance(hmac_secret, (bytes, bytearray)) or len(hmac_secret) == 0:
+        return False
+    raw_tok = kv_params.get("hkv_auth_token")
+    if not isinstance(raw_tok, str) or len(raw_tok) != 64:
+        return False
+    csha_raw = kv_params.get("commit_sha")
+    if csha_raw is None or not str(csha_raw):
+        return False
+    tid = str(kv_params.get("tenant_id") if kv_params.get("tenant_id") is not None else default_tenant_id)
+    rid = str(kv_params.get("repo_id") if kv_params.get("repo_id") is not None else default_repo_id)
+    csha = str(csha_raw)
+    ipatch = str(
+        kv_params.get("indexer_patch_sha256")
+        if kv_params.get("indexer_patch_sha256") is not None
+        else default_indexer_patch_sha256
+    )
+    raw_exp = kv_params.get("hkv_auth_exp")
+    if raw_exp is not None:
+        if isinstance(raw_exp, bool):
+            return False
+        try:
+            exp_i = int(raw_exp)
+        except (TypeError, ValueError):
+            return False
+        cur_t = time.time() if now is None else float(now)
+        if cur_t > float(exp_i):
+            return False
+        exp_str = str(exp_i)
+    else:
+        exp_str = ""
+    msg = f"hkv-kv-params-auth-v1|{len(tid)}:{tid}|{len(rid)}:{rid}|{len(csha)}:{csha}|{len(ipatch)}:{ipatch}|{exp_str}".encode(
+        "utf-8"
+    )
+    expected = hmac.new(bytes(hmac_secret), msg, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(raw_tok.lower(), expected)
+
+
+def _extract_kv_transfer_params_dict(request: Any) -> Optional[Mapping[str, Any]]:
+    if request is None or isinstance(request, str):
+        return None
+    if isinstance(request, Mapping):
+        kvp = request.get("kv_transfer_params")
+        return kvp if isinstance(kvp, Mapping) else None
+    kvp = getattr(request, "kv_transfer_params", None)
+    return kvp if isinstance(kvp, Mapping) else None
 
 
 def _extract_request_param(request: Any, key: str, default: Any = None) -> Any:
@@ -2003,8 +2127,18 @@ class HKVvLLMConnector(KVConnectorBase_V1):
         if store is not None:
             self.store = store
             self._owns_store = False
+            self._owned_session_cipher: Optional[Any] = None
         else:
-            self.store = NVMeL4BlockStore(self.hkv_config)
+            session_cipher: Optional[Any] = None
+            if self.hkv_config.encrypt_l4:
+                from .crypto import L4SessionCipher, key_from_env
+
+                # Fail closed: encrypt_l4=True requires explicit key material from HKV_L4_KEY
+                # (never silently fall back to plaintext or unrecoverable ephemeral key).
+                master_key = key_from_env("HKV_L4_KEY")
+                session_cipher = L4SessionCipher(master_key, ephemeral=False)
+            self._owned_session_cipher = session_cipher
+            self.store = NVMeL4BlockStore(self.hkv_config, session_cipher=session_cipher)
             self._owns_store = True
 
         if registry is not None:
@@ -2051,6 +2185,7 @@ class HKVvLLMConnector(KVConnectorBase_V1):
         self._cache_misses: int = 0
         self._sessions_saved: int = 0
         self._paged_tokens_restored: int = 0
+        self._untrusted_param_refusals: int = 0
 
     def _init_super(
         self,
@@ -2196,6 +2331,7 @@ class HKVvLLMConnector(KVConnectorBase_V1):
                 active_pinned_sessions=active_pins,
                 sessions_saved=self._sessions_saved,
                 paged_tokens_restored=self._paged_tokens_restored,
+                untrusted_param_refusals=self._untrusted_param_refusals,
             )
 
     def reset_telemetry(self) -> None:
@@ -2211,6 +2347,116 @@ class HKVvLLMConnector(KVConnectorBase_V1):
             self._cache_misses = 0
             self._sessions_saved = 0
             self._paged_tokens_restored = 0
+            self._untrusted_param_refusals = 0
+
+    def _resolve_authenticated_request_scope(
+        self,
+        request: Any,
+        *,
+        tenant_id: Optional[str] = None,
+        repo_id: Optional[str] = None,
+        commit_sha: Optional[str] = None,
+        indexer_patch_sha256: Optional[str] = None,
+    ) -> Optional[Tuple[str, str, str, str]]:
+        """Resolve ``(tenant_id, repo_id, commit_sha, indexer_patch_sha256)`` fail-closed (Issue #11).
+
+        Priority:
+          1. Explicit server-side keyword arguments (``tenant_id`` / ``commit_sha``).
+          2. Trusted server-side ``config.tenant_identity_resolver(request)`` callback.
+          3. ``request.kv_transfer_params`` ONLY when either:
+             - authenticated via server-signed ``hkv_auth_token`` (``sign_kv_transfer_params``), or
+             - ``config.allow_untrusted_kv_transfer_params=True`` (explicitly opted in).
+        Returns ``None`` on missing ``commit_sha`` or untrusted/unauthenticated params.
+        """
+        # 1. Explicit trusted server-side kwargs
+        if tenant_id is not None or commit_sha is not None:
+            eff_commit = None if commit_sha is None else str(commit_sha)
+            if not eff_commit:
+                return None
+            eff_tenant = str(tenant_id if tenant_id is not None else self.config.default_tenant_id)
+            eff_repo = str(repo_id if repo_id is not None else self.config.default_repo_id)
+            eff_patch = (
+                self.config.indexer_patch_sha256
+                if indexer_patch_sha256 is None
+                else str(indexer_patch_sha256)
+            )
+            return eff_tenant, eff_repo, eff_commit, eff_patch
+
+        # 2. Trusted server-side resolver callback (e.g. API gateway middleware)
+        if self.config.tenant_identity_resolver is not None:
+            resolved = self.config.tenant_identity_resolver(request)
+            if not isinstance(resolved, Mapping):
+                with self._lock:
+                    self._untrusted_param_refusals += 1
+                return None
+            eff_commit_raw = resolved.get("commit_sha")
+            if not eff_commit_raw:
+                return None
+            eff_tenant = str(
+                resolved.get("tenant_id")
+                if resolved.get("tenant_id") is not None
+                else self.config.default_tenant_id
+            )
+            eff_repo = str(
+                resolved.get("repo_id")
+                if resolved.get("repo_id") is not None
+                else self.config.default_repo_id
+            )
+            eff_patch = str(
+                resolved.get("indexer_patch_sha256")
+                if resolved.get("indexer_patch_sha256") is not None
+                else self.config.indexer_patch_sha256
+            )
+            return eff_tenant, eff_repo, str(eff_commit_raw), eff_patch
+
+        # 3. Request kv_transfer_params / direct request fields (caller-controlled in stock vLLM v1!)
+        kv_params = _extract_kv_transfer_params_dict(request)
+        if kv_params is not None:
+            if not kv_params.get("commit_sha"):
+                return None
+            if not self.config.allow_untrusted_kv_transfer_params:
+                if not verify_kv_transfer_params_auth(
+                    self.hkv_config.hmac_secret,
+                    kv_params,
+                    default_tenant_id=self.config.default_tenant_id,
+                    default_repo_id=self.config.default_repo_id,
+                    default_indexer_patch_sha256=self.config.indexer_patch_sha256,
+                ):
+                    with self._lock:
+                        self._untrusted_param_refusals += 1
+                    return None
+            eff_tenant = str(
+                kv_params.get("tenant_id")
+                if kv_params.get("tenant_id") is not None
+                else self.config.default_tenant_id
+            )
+            eff_repo = str(
+                kv_params.get("repo_id")
+                if kv_params.get("repo_id") is not None
+                else self.config.default_repo_id
+            )
+            eff_commit = str(kv_params["commit_sha"])
+            eff_patch = str(
+                kv_params.get("indexer_patch_sha256")
+                if kv_params.get("indexer_patch_sha256") is not None
+                else self.config.indexer_patch_sha256
+            )
+            return eff_tenant, eff_repo, eff_commit, eff_patch
+
+        # Direct request attributes (non-kv_transfer_params Python objects)
+        eff_commit_raw = _extract_request_param(request, "commit_sha", None)
+        if not eff_commit_raw:
+            return None
+        if not self.config.allow_untrusted_kv_transfer_params:
+            with self._lock:
+                self._untrusted_param_refusals += 1
+            return None
+        eff_tenant = str(_extract_request_param(request, "tenant_id", self.config.default_tenant_id))
+        eff_repo = str(_extract_request_param(request, "repo_id", self.config.default_repo_id))
+        eff_patch = str(
+            _extract_request_param(request, "indexer_patch_sha256", self.config.indexer_patch_sha256)
+        )
+        return eff_tenant, eff_repo, str(eff_commit_raw), eff_patch
 
     # ------------------------------------------------------------------
     # Scheduler-Side vLLM v1 Lifecycle
@@ -2239,33 +2485,19 @@ class HKVvLLMConnector(KVConnectorBase_V1):
         if computed < 0:
             raise ValueError(f"num_computed_tokens must be >= 0, got {computed}")
 
-        eff_tenant = str(
-            tenant_id
-            if tenant_id is not None
-            else _extract_request_param(request, "tenant_id", self.config.default_tenant_id)
+        scope = self._resolve_authenticated_request_scope(
+            request,
+            tenant_id=tenant_id,
+            repo_id=repo_id,
+            commit_sha=commit_sha,
+            indexer_patch_sha256=indexer_patch_sha256,
         )
-        eff_repo = str(
-            repo_id
-            if repo_id is not None
-            else _extract_request_param(request, "repo_id", self.config.default_repo_id)
-        )
-        eff_commit = (
-            str(commit_sha)
-            if commit_sha is not None
-            else _extract_request_param(request, "commit_sha", None)
-        )
-        req_patch = (
-            str(indexer_patch_sha256)
-            if indexer_patch_sha256 is not None
-            else _extract_request_param(request, "indexer_patch_sha256", None)
-        )
-        eff_patch = self.config.indexer_patch_sha256 if req_patch is None else str(req_patch)
-
-        if not eff_commit:
+        if scope is None:
             with self._lock:
                 self._matched_sessions.pop(req_id, None)
                 self._cache_misses += 1
             return 0, False
+        eff_tenant, eff_repo, eff_commit, eff_patch = scope
 
         # Strict indexer version guard: request cannot force a mismatched indexer patch!
         if eff_patch != self.config.indexer_patch_sha256:
@@ -2527,11 +2759,14 @@ class HKVvLLMConnector(KVConnectorBase_V1):
                 continue
             if req_id in loads or req_id in saves:
                 continue
-            commit_sha = _extract_request_param(req, "commit_sha", None)
-            if not commit_sha:
+            scope = self._resolve_authenticated_request_scope(req)
+            if scope is None:
                 continue
-            tenant_id = str(_extract_request_param(req, "tenant_id", self.config.default_tenant_id))
-            repo_id = str(_extract_request_param(req, "repo_id", self.config.default_repo_id))
+            tenant_id, repo_id, commit_sha, idx_patch = scope
+            if idx_patch != self.config.indexer_patch_sha256:
+                with self._lock:
+                    self._indexer_version_mismatches += 1
+                continue
             blks = _extract_block_ids(_extract_request_param(req, "block_ids", None))
             ptoks = _extract_prompt_token_count(req) or 0
             nct = int(_extract_request_param(req, "num_computed_tokens", 0) or 0)
@@ -2541,9 +2776,6 @@ class HKVvLLMConnector(KVConnectorBase_V1):
             del_files = tuple(_extract_request_param(req, "deleted_files", ()) or ())
             f_ranges = _extract_request_param(req, "file_block_ranges", None) or {}
             pin_blks = list(_extract_request_param(req, "pinned_block_ids", ()) or ())
-            idx_patch = str(
-                _extract_request_param(req, "indexer_patch_sha256", self.config.indexer_patch_sha256)
-            )
             saves[req_id] = HKVRequestSaveSpec(
                 request_id=req_id,
                 tenant_id=tenant_id,

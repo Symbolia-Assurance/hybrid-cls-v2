@@ -1395,6 +1395,7 @@ class TestTorchSuperBoxAndHotStateE2E(unittest.TestCase):
                 sbox_group_size=4,
                 sbox_activation_min_sboxes=2,
                 sbox_top_k=4,
+                sbox_require_exact_certificate=False,
                 enable_hot_state_bundle=True,
             )
             eng = Qwen4HKVCudaEngine(cfg, rolling_tail_blocks=4)

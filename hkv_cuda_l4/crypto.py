@@ -635,6 +635,29 @@ class L4SessionCipher:
         self._refcount: int = 1
         self._subkeys: Dict[Tuple[str, int, str], Tuple[bytearray, Any]] = {}
         self._key_check_hex: Optional[str] = None
+        self._write_epochs: Dict[str, int] = {}
+
+    def allocate_write_epoch(self, partition_id: str, *, min_epoch: int = 1) -> int:
+        """Allocate a strictly monotonic uint32 ``write_epoch`` for ``partition_id``.
+
+        Prevents AES-256-GCM ``(key, nonce)`` reuse across partition rewrites, retries,
+        and reopened stores sharing the same ``session_salt`` (fixes Issue #12).
+        """
+        pid = str(partition_id)
+        floor = int(min_epoch)
+        if floor < 0:
+            raise ValueError(f"min_epoch must be >= 0, got {floor}")
+        with self._lock:
+            if self._shredded:
+                raise L4ShreddedError("Cannot allocate write_epoch on a crypto-shredded L4SessionCipher.")
+            prev = self._write_epochs.get(pid, 0)
+            nxt = max(prev + 1, floor)
+            if nxt >= (1 << 32):
+                raise L4IntegrityError(
+                    f"AES-256-GCM write_epoch exhausted for partition {pid!r}; rotate session_salt."
+                )
+            self._write_epochs[pid] = nxt
+            return nxt
 
     @property
     def is_shredded(self) -> bool:

@@ -741,3 +741,87 @@ def test_blind_audit_regressions_short_tail_6probes_and_eviction_overload():
     assert dec_600.should_escalate_to_ol is True
 
 
+def test_security_issue13_csprng_hmac_default_and_reject_weak_keys():
+    from hybrid_cls_v2.config import LEGACY_INSECURE_DEFAULT_HMAC_KEY
+
+    cfg = CLSV2Config()
+    assert len(cfg.isolation_hmac_key) >= 32
+    assert cfg.isolation_hmac_key != LEGACY_INSECURE_DEFAULT_HMAC_KEY
+
+    # Public hardcoded legacy key MUST fail closed unless explicitly opted in
+    with pytest.raises(ValueError, match="legacy"):
+        CLSV2Config(isolation_hmac_key=LEGACY_INSECURE_DEFAULT_HMAC_KEY)
+
+    # Short keys (< 16 bytes) MUST fail closed
+    with pytest.raises(ValueError, match="16 bytes"):
+        CLSV2Config(isolation_hmac_key=b"too-short")
+
+    # Explicit opt-in still works for local dev/migration tests
+    cfg_dev = CLSV2Config(
+        isolation_hmac_key=LEGACY_INSECURE_DEFAULT_HMAC_KEY,
+        allow_insecure_dev_hmac_key=True,
+    )
+    assert cfg_dev.isolation_hmac_key == LEGACY_INSECURE_DEFAULT_HMAC_KEY
+
+
+def test_security_issue14_authenticate_full_envelope_before_json_parse():
+    import struct
+
+    model = _make_mini_model()
+    key = b"issue14-full-envelope-auth-key-32b"
+    cfg = CLSV2Config(
+        budget_bytes=64 * 1024,
+        ttt_steps=1,
+        chunk_size=512,
+        isolation_hmac_key=key,
+    )
+    engine = CLSV2Engine(cfg)
+    src = _make_clean_polyglot_repo(2048, seed=1414)
+    reg = engine.prefill(model, _encode_bytes(src), source_text=src, repo_id="tenant-a/repo-1")
+    blob = reg.serialize(hmac_key=key)
+
+    hdr_fmt = "<8sI32s32sIIIII"
+    hdr_size = struct.calcsize(hdr_fmt)
+    magic, version, repo_hash, tag, repo_len, cfg_len, meta_len, neo_len, hip_len = struct.unpack_from(
+        hdr_fmt, blob, 0
+    )
+    p0 = hdr_size
+    repo_b = blob[p0 : p0 + repo_len]
+    p1 = p0 + repo_len
+    cfg_b = blob[p1 : p1 + cfg_len]
+    p2 = p1 + cfg_len
+    meta_b = blob[p2 : p2 + meta_len]
+    p3 = p2 + meta_len
+    neo_b = blob[p3 : p3 + neo_len]
+    p4 = p3 + neo_len
+    hip_b = blob[p4 : p4 + hip_len]
+
+    def _repack(rb=repo_b, cb=cfg_b, mb=meta_b, nb=neo_b, hb=hip_b):
+        h = struct.pack(hdr_fmt, magic, version, repo_hash, tag, len(rb), len(cb), len(mb), len(nb), len(hb))
+        return h + rb + cb + mb + nb + hb
+
+    # 1. Tampering repo_blob MUST fail HMAC
+    with pytest.raises(ValueError, match="HMAC"):
+        CLSV2Register.deserialize(_repack(rb=b"tenant-evil/repo-9"), hmac_key=key)
+
+    # 2. Tampering cfg_blob (valid JSON with forged budget/settings) MUST fail HMAC
+    forged_cfg = cfg_b.replace(b'"budget_bytes":65536', b'"budget_bytes":999999')
+    assert forged_cfg != cfg_b
+    with pytest.raises(ValueError, match="HMAC"):
+        CLSV2Register.deserialize(_repack(cb=forged_cfg), expected_repo_id="tenant-a/repo-1", hmac_key=key)
+
+    # 3. Tampering cfg_blob with MALFORMED JSON MUST fail HMAC BEFORE json.loads() runs!
+    with pytest.raises(ValueError, match="HMAC"):
+        CLSV2Register.deserialize(_repack(cb=b"{not-valid-json"), expected_repo_id="tenant-a/repo-1", hmac_key=key)
+
+    # 4. Tampering meta_blob MUST fail HMAC
+    forged_meta = meta_b + b" "
+    with pytest.raises(ValueError, match="HMAC"):
+        CLSV2Register.deserialize(_repack(mb=forged_meta), expected_repo_id="tenant-a/repo-1", hmac_key=key)
+
+    # 5. Unmodified register deserializes cleanly
+    restored = CLSV2Register.deserialize(blob, expected_repo_id="tenant-a/repo-1", hmac_key=key)
+    assert restored.repo_id == "tenant-a/repo-1"
+
+
+

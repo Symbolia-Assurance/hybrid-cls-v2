@@ -22,14 +22,30 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 DIRECT_IO_ALIGNMENT: int = 4096
 DEFAULT_HMAC_DEV_SECRET: bytes = b"symbolia-hkv-cuda-l4-dev-secret-override-in-prod"
+MIN_HMAC_SECRET_BYTES: int = 16
+_PROCESS_EPHEMERAL_HMAC_SECRET: bytes = os.urandom(32)
 QWEN4_35B_FULL_ATTN_LAYERS: Tuple[int, ...] = (3, 7, 11, 15, 19, 23, 27, 31, 35, 39)
 DFLASH2_DEFAULT_MODEL_ID: str = "RedHatAI/Qwen4-35B-A3B-speculator.dflash2"
 DFLASH2_QWEN4_TARGET_LAYERS: Tuple[int, ...] = (19, 23, 27, 31, 35)
+
+
+def _default_hmac_secret() -> bytes:
+    """Return ``HKV_HMAC_SECRET`` from env when set, else a per-process 256-bit CSPRNG secret.
+
+    Never defaults to the published ``DEFAULT_HMAC_DEV_SECRET`` constant (fixes Issue #13).
+    """
+    env_val = os.environ.get("HKV_HMAC_SECRET", "").strip()
+    if env_val:
+        if env_val.startswith("hex:"):
+            return bytes.fromhex(env_val[4:].strip())
+        return env_val.encode("utf-8")
+    return _PROCESS_EPHEMERAL_HMAC_SECRET
 
 
 def ceil_align(n: int, align: int = DIRECT_IO_ALIGNMENT) -> int:
@@ -78,6 +94,65 @@ def compute_staggered_refresh_phases(
     return tuple((j * refresh_interval) // num_full_attn_layers for j in range(num_full_attn_layers))
 
 
+def plan_exact_cold_block_tiles(
+    row_block_lists: Sequence[Sequence[int]],
+    max_blocks_per_tile: int = 2048,
+) -> List[Tuple[int, int, List[int]]]:
+    """Partition query rows ``0..S-1`` into contiguous exact tiles with bounded O(1) block residency.
+
+    Unlike frequency truncation (which silently drops valid top-K winners when a chunk's union
+    exceeds ``max_blocks_per_tile``), this packs whole contiguous row ranges ``[q0, q1)`` until
+    admitting the next row would exceed ``max_blocks_per_tile`` unique blocks.
+
+    Guarantees:
+    - Every row ``i`` appears in exactly one tile ``(q0, q1, tile_blocks)``.
+    - Every selected block in ``row_block_lists[i]`` is present in ``tile_blocks`` (0 dropped winners).
+    - Every tile satisfies ``len(tile_blocks) <= max(max_blocks_per_tile, len(row_i))``.
+    - Fast-path: when the whole chunk fits in ``<= max_blocks_per_tile``, returns a single tile.
+    """
+    if isinstance(max_blocks_per_tile, bool) or not isinstance(max_blocks_per_tile, int) or max_blocks_per_tile <= 0:
+        raise ValueError(f"max_blocks_per_tile must be a positive int, got {max_blocks_per_tile!r}")
+    s_len = len(row_block_lists)
+    if s_len == 0:
+        return []
+
+    tiles: List[Tuple[int, int, List[int]]] = []
+    cur_start = 0
+    cur_union: Set[int] = set()
+
+    for row_idx, row_blks in enumerate(row_block_lists):
+        row_set = {int(b) for b in row_blks}
+        if not row_set:
+            continue
+        if cur_union and len(cur_union | row_set) > max_blocks_per_tile:
+            tiles.append((cur_start, row_idx, sorted(cur_union)))
+            cur_start = row_idx
+            cur_union = set(row_set)
+        else:
+            cur_union |= row_set
+
+    tiles.append((cur_start, s_len, sorted(cur_union)))
+    return tiles
+
+
+def count_merged_spans(spans: Sequence[Tuple[int, int, int]]) -> int:
+    """Count contiguous merged ``(seg_idx, global_start, count)`` runs."""
+    if not spans:
+        return 0
+    ordered = sorted(spans, key=lambda x: (x[0], x[1]))
+    merged_end: Optional[Tuple[int, int]] = None
+    runs = 0
+    for seg_idx, g_start, count in ordered:
+        if count <= 0:
+            continue
+        if merged_end is not None and merged_end[0] == seg_idx and merged_end[1] >= g_start:
+            merged_end = (seg_idx, max(merged_end[1], g_start + count))
+        else:
+            runs += 1
+            merged_end = (seg_idx, g_start + count)
+    return runs
+
+
 @dataclass
 class HKVCudaL4Config:
     """Configuration for the Linux O_DIRECT NVMe L4 block store and Qwen4 engine.
@@ -102,16 +177,27 @@ class HKVCudaL4Config:
     io_workers: int = 16
     idx_stream_chunk_blocks: int = 32768
     compaction_tombstone_threshold: float = 0.25
-    hmac_secret: bytes = field(default=DEFAULT_HMAC_DEV_SECRET, repr=False)
+    hmac_secret: bytes = field(default_factory=_default_hmac_secret, repr=False)
+    allow_insecure_dev_hmac_secret: bool = False
     nvme_root: str = "/var/tmp/hkv_nvme"
     pin_bounce_memory: bool = True
     dir_mode: int = 0o700
     file_mode: int = 0o600
     # v1.1.0: Level-2 DC-Box Super-Box pruning + sequential hot_state.bin fast cold open
+    # v1.3.0: Raise default activation to 4096 superboxes (~1M tokens) + fragmentation &
+    # exact-certificate guards so 133K-512K repos stay on contiguous full scan (avoids 2.17x
+    # fragmented-read regression and eliminates uncertified box cuts).
     sbox_group_size: int = 64
-    sbox_activation_min_sboxes: int = 400
+    sbox_activation_min_sboxes: int = 4096
     sbox_top_k: int = 256
+    sbox_max_merged_runs: int = 32
+    sbox_require_exact_certificate: bool = True
     enable_hot_state_bundle: bool = True
+    # v1.3.0 pure-O(1) storage & build optimizations (0 B permanent serving VRAM):
+    # - max_extent_blocks: coalesce contiguous O_DIRECT KV reads up to 64 blocks (256 KiB scratch)
+    # - writer_index_cache_max_bytes: ephemeral build-only index cache (<= 64 MiB), freed on seal()
+    max_extent_blocks: int = 64
+    writer_index_cache_max_bytes: int = 64 * 1024 * 1024
     # v1.2.0: MFlashKV-inspired 3-layer-ahead async NVMe prefetch + shared GPU page cache (opt-in)
     enable_async_prefetch: bool = False
     prefetch_lookahead_layers: int = 3
@@ -163,6 +249,19 @@ class HKVCudaL4Config:
         if not isinstance(self.hmac_secret, (bytes, bytearray)) or len(self.hmac_secret) == 0:
             raise ValueError("hmac_secret must be non-empty bytes")
         self.hmac_secret = bytes(self.hmac_secret)
+        self.allow_insecure_dev_hmac_secret = bool(self.allow_insecure_dev_hmac_secret)
+        if not self.allow_insecure_dev_hmac_secret:
+            if self.hmac_secret == DEFAULT_HMAC_DEV_SECRET:
+                raise ValueError(
+                    "Refusing public hardcoded DEFAULT_HMAC_DEV_SECRET; supply a private >=16-byte "
+                    "hmac_secret (or set HKV_HMAC_SECRET env, or allow_insecure_dev_hmac_secret=True "
+                    "for offline dev fixtures only)."
+                )
+            if len(self.hmac_secret) < MIN_HMAC_SECRET_BYTES:
+                raise ValueError(
+                    f"hmac_secret must be >= {MIN_HMAC_SECRET_BYTES} bytes, got {len(self.hmac_secret)} "
+                    "(or set allow_insecure_dev_hmac_secret=True for offline dev fixtures only)."
+                )
         if self.sbox_group_size <= 0:
             raise ValueError(f"sbox_group_size must be > 0, got {self.sbox_group_size}")
         if self.sbox_activation_min_sboxes < 0:
@@ -171,6 +270,15 @@ class HKVCudaL4Config:
             )
         if self.sbox_top_k <= 0:
             raise ValueError(f"sbox_top_k must be > 0, got {self.sbox_top_k}")
+        if isinstance(self.sbox_max_merged_runs, bool) or self.sbox_max_merged_runs <= 0:
+            raise ValueError(f"sbox_max_merged_runs must be > 0, got {self.sbox_max_merged_runs!r}")
+        self.sbox_require_exact_certificate = bool(self.sbox_require_exact_certificate)
+        if isinstance(self.max_extent_blocks, bool) or self.max_extent_blocks <= 0:
+            raise ValueError(f"max_extent_blocks must be > 0, got {self.max_extent_blocks!r}")
+        if isinstance(self.writer_index_cache_max_bytes, bool) or self.writer_index_cache_max_bytes < 0:
+            raise ValueError(
+                f"writer_index_cache_max_bytes must be >= 0, got {self.writer_index_cache_max_bytes!r}"
+            )
         if isinstance(self.prefetch_lookahead_layers, bool) or self.prefetch_lookahead_layers < 0:
             raise ValueError(
                 f"prefetch_lookahead_layers must be >= 0, got {self.prefetch_lookahead_layers}"

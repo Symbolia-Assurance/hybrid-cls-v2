@@ -39,6 +39,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import fcntl
+import json
 import math
 import mmap
 import os
@@ -730,6 +731,13 @@ class WriterSession:
         self._encrypt_l4: bool = bool(self.config.encrypt_l4)
         self._session_cipher: Optional[L4SessionCipher] = store.session_cipher
         self._layer_local_blocks: Dict[int, int] = {}
+        # v1.3.0 ephemeral build-only index cache (<= writer_index_cache_max_bytes; freed on seal/abort).
+        # Stores only compact (idx_bytes + 2B idx_scale) per committed row to eliminate 32.97x
+        # quadratic index re-reads during repo prefill with 0 B permanent serving overhead.
+        self._ephemeral_idx_cache: Dict[int, bytearray] = {}
+        self._ephemeral_idx_scale_cache: Dict[int, bytearray] = {}
+        self._ephemeral_idx_cached_blocks: Dict[int, int] = {}
+        self._ephemeral_idx_cache_bytes: int = 0
         self._file_block_ranges: Dict[str, Tuple[int, int]] = {}
         self._file_metadata: Dict[str, Dict[str, Any]] = {}
         self._hot_state_path: str = ""
@@ -737,12 +745,42 @@ class WriterSession:
         self._hot_state_bytes: int = 0
         self._sealed = False
         self._aborted = False
+        self._write_epoch: int = 0
 
         if self._encrypt_l4:
             if self._session_cipher is None:
                 raise L4IntegrityError("encrypt_l4=True requires a non-None L4SessionCipher.")
             if self._session_cipher.is_shredded:
                 raise L4ShreddedError("Cannot start WriterSession with a crypto-shredded L4SessionCipher.")
+            # Inspect any pre-existing manifest or .tag headers BEFORE truncating files so
+            # write_epoch strictly advances across rewrites and restarts (zero GCM nonce reuse; Issue #12).
+            prev_epoch = 0
+            existing_manifest_path = os.path.join(self.partition_dir, "manifest.json")
+            if os.path.isfile(existing_manifest_path):
+                try:
+                    with open(existing_manifest_path, "r", encoding="utf-8") as mf:
+                        raw_m = json.load(mf)
+                    cmeta = (raw_m.get("file_metadata") or {}).get(CRYPTO_METADATA_KEY) or {}
+                    prev_epoch = max(prev_epoch, int(cmeta.get("write_epoch", 0) or 0))
+                except Exception:
+                    pass
+            try:
+                for entry_name in os.listdir(self.partition_dir):
+                    if entry_name.endswith(".tag"):
+                        tp = os.path.join(self.partition_dir, entry_name)
+                        try:
+                            with open(tp, "rb") as tf:
+                                hdr4 = tf.read(4)
+                            if len(hdr4) == 4:
+                                (ep_disk,) = struct.unpack(">I", hdr4)
+                                prev_epoch = max(prev_epoch, int(ep_disk))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            self._write_epoch = self._session_cipher.allocate_write_epoch(
+                self.partition_id, min_epoch=prev_epoch + 1
+            )
 
         try:
             for li in range(self.config.num_full_attn_layers):
@@ -769,6 +807,9 @@ class WriterSession:
                         f"{scl_path}.tag", self.config.use_direct_io, self.config.file_mode, store._bounce_pool
                     )
                 self._layer_local_blocks[li] = 0
+                self._ephemeral_idx_cache[li] = bytearray()
+                self._ephemeral_idx_scale_cache[li] = bytearray()
+                self._ephemeral_idx_cached_blocks[li] = 0
         except Exception:
             self.abort()
             raise
@@ -791,6 +832,53 @@ class WriterSession:
     @property
     def layer_block_counts(self) -> Dict[int, int]:
         return dict(self._layer_local_blocks)
+
+    @property
+    def ephemeral_index_cache_bytes(self) -> int:
+        """Current bytes held in the build-only index cache (guaranteed 0 after seal/abort)."""
+        return int(self._ephemeral_idx_cache_bytes)
+
+    def _release_ephemeral_index_cache(self) -> None:
+        self._ephemeral_idx_cache.clear()
+        self._ephemeral_idx_scale_cache.clear()
+        self._ephemeral_idx_cached_blocks.clear()
+        self._ephemeral_idx_cache_bytes = 0
+
+    def _cache_committed_index_tail(
+        self,
+        layer_idx: int,
+        local_start: int,
+        num_blocks: int,
+        idx_bytes: Union[bytes, bytearray, memoryview],
+        scl_bytes: Union[bytes, bytearray, memoryview],
+    ) -> None:
+        """Append committed (idx, 2B idx_scale) rows to the bounded build-only cache.
+
+        Called strictly AFTER disk writes succeed and ``_layer_local_blocks`` advances.
+        Never caches across gaps or beyond ``config.writer_index_cache_max_bytes``.
+        """
+        cap = int(self.config.writer_index_cache_max_bytes)
+        if cap <= 0 or num_blocks <= 0:
+            return
+        if self._ephemeral_idx_cached_blocks.get(layer_idx, -1) != local_start:
+            return
+        idx_stride = self.config.idx_block_bytes
+        scl_stride = self.config.scl_block_bytes
+        idx_off = self.config.scl_idx_scale_offset
+        per_blk_bytes = idx_stride + 2
+        remaining = cap - self._ephemeral_idx_cache_bytes
+        fit_blocks = min(num_blocks, remaining // per_blk_bytes)
+        if fit_blocks <= 0:
+            return
+        idx_mv = memoryview(idx_bytes)
+        scl_mv = memoryview(scl_bytes)
+        self._ephemeral_idx_cache[layer_idx].extend(idx_mv[: fit_blocks * idx_stride])
+        scale_buf = self._ephemeral_idx_scale_cache[layer_idx]
+        for i in range(fit_blocks):
+            off = i * scl_stride + idx_off
+            scale_buf.extend(scl_mv[off : off + 2])
+        self._ephemeral_idx_cached_blocks[layer_idx] = local_start + fit_blocks
+        self._ephemeral_idx_cache_bytes += fit_blocks * per_blk_bytes
 
     def _validate_layer_idx(self, layer_idx: int) -> int:
         li = int(layer_idx)
@@ -848,13 +936,31 @@ class WriterSession:
         if n > 0:
             if cipher is not None:
                 kv_ct, kv_tags = cipher.encrypt_records(
-                    self.partition_id, li, "kv", local_start, kv_bytes, self.config.kv_block_bytes
+                    self.partition_id,
+                    li,
+                    "kv",
+                    local_start,
+                    kv_bytes,
+                    self.config.kv_block_bytes,
+                    write_epoch=self._write_epoch,
                 )
                 idx_ct, idx_tags = cipher.encrypt_records(
-                    self.partition_id, li, "idx", local_start, idx_bytes, self.config.idx_block_bytes
+                    self.partition_id,
+                    li,
+                    "idx",
+                    local_start,
+                    idx_bytes,
+                    self.config.idx_block_bytes,
+                    write_epoch=self._write_epoch,
                 )
                 scl_ct, scl_tags = cipher.encrypt_records(
-                    self.partition_id, li, "scl", local_start, scl_bytes, self.config.scl_block_bytes
+                    self.partition_id,
+                    li,
+                    "scl",
+                    local_start,
+                    scl_bytes,
+                    self.config.scl_block_bytes,
+                    write_epoch=self._write_epoch,
                 )
                 self._kv_writers[li].write(kv_ct)
                 self._idx_writers[li].write(idx_ct)
@@ -867,6 +973,7 @@ class WriterSession:
                 self._idx_writers[li].write(idx_bytes)
                 self._scl_writers[li].write(scl_bytes)
             self._layer_local_blocks[li] = local_start + n
+            self._cache_committed_index_tail(li, local_start, n, idx_bytes, scl_bytes)
         g_start = self.start_block_offset + local_start
         return g_start, g_start + n
 
@@ -968,19 +1075,22 @@ class WriterSession:
         scl_bytes = ctypes.string_at(scl_packed.data_ptr(), n * cfg.scl_block_bytes)
         return self.append_blocks_raw(li, n, kv_bytes, idx_bytes, scl_bytes)
 
-    def stream_committed_index_keys(
+    def stream_committed_index_keys_raw(
         self,
         layer_idx: int,
         chunk_blocks: Optional[int] = None,
-        device: Any = None,
-    ) -> Iterator[Tuple[int, Any, Any]]:
-        """Stream already-appended local `.idx` + `.scl` blocks during `repo_prefill` (O(1) RAM)."""
-        import torch
+    ) -> Iterator[Tuple[int, int, bytes, bytes]]:
+        """Pure-stdlib stream of committed ``(start_blk, n, idx_bytes, idx_scale_2b_bytes)``.
 
+        Serves committed rows within the bounded build-only cache directly from memory
+        (eliminating 32.97x quadratic index rereads during repo prefill) and spills
+        transparently to authenticated disk reads beyond ``writer_index_cache_max_bytes``.
+        """
         if self._sealed or self._aborted:
             raise RuntimeError("Cannot read committed blocks from closed WriterSession")
         li = self._validate_layer_idx(layer_idx)
         total = self._layer_local_blocks[li]
+        cipher = self._require_active_cipher()
         if total <= 0:
             return
         cfg = self.config
@@ -988,14 +1098,50 @@ class WriterSession:
         idx_stride = cfg.idx_block_bytes
         scl_stride = cfg.scl_block_bytes
         idx_off = cfg.scl_idx_scale_offset
-        d_idx = cfg.indexer_head_dim
         idx_w = self._idx_writers[li]
         scl_w = self._scl_writers[li]
-        cipher = self._require_active_cipher()
+
+        cached_n = min(total, self._ephemeral_idx_cached_blocks.get(li, 0))
+        cached_idx = self._ephemeral_idx_cache.get(li)
+        cached_scl = self._ephemeral_idx_scale_cache.get(li)
 
         start = 0
         while start < total:
             n = min(c_blks, total - start)
+            if cached_idx is not None and cached_scl is not None and start < cached_n:
+                hit_n = min(n, cached_n - start)
+                idx_part = bytes(cached_idx[start * idx_stride : (start + hit_n) * idx_stride])
+                scl2_part = bytes(cached_scl[start * 2 : (start + hit_n) * 2])
+                if hit_n == n:
+                    yield start, n, idx_part, scl2_part
+                    start += n
+                    continue
+                # Boundary chunk straddling cache cap: seamlessly fetch spilled tail from disk.
+                tail_start = start + hit_n
+                tail_n = n - hit_n
+                tail_idx = idx_w.read_range(tail_start * idx_stride, tail_n * idx_stride)
+                tail_scl = scl_w.read_range(tail_start * scl_stride, tail_n * scl_stride)
+                if cipher is not None:
+                    idx_tags = self._idx_tag_writers[li].read_range(
+                        tail_start * L4_TAG_RECORD_BYTES, tail_n * L4_TAG_RECORD_BYTES
+                    )
+                    scl_tags = self._scl_tag_writers[li].read_range(
+                        tail_start * L4_TAG_RECORD_BYTES, tail_n * L4_TAG_RECORD_BYTES
+                    )
+                    tail_idx = cipher.decrypt_records(
+                        self.partition_id, li, "idx", tail_start, tail_idx, idx_tags, idx_stride
+                    )
+                    tail_scl = cipher.decrypt_records(
+                        self.partition_id, li, "scl", tail_start, tail_scl, scl_tags, scl_stride
+                    )
+                tail_scl2 = bytearray(tail_n * 2)
+                for i in range(tail_n):
+                    off = i * scl_stride + idx_off
+                    tail_scl2[i * 2 : i * 2 + 2] = tail_scl[off : off + 2]
+                yield start, n, idx_part + tail_idx, scl2_part + bytes(tail_scl2)
+                start += n
+                continue
+
             idx_raw = idx_w.read_range(start * idx_stride, n * idx_stride)
             scl_raw = scl_w.read_range(start * scl_stride, n * scl_stride)
             if cipher is not None:
@@ -1011,14 +1157,32 @@ class WriterSession:
                 scl_raw = cipher.decrypt_records(
                     self.partition_id, li, "scl", start, scl_raw, scl_tags, scl_stride
                 )
+            scl2_buf = bytearray(n * 2)
+            for i in range(n):
+                off = i * scl_stride + idx_off
+                scl2_buf[i * 2 : i * 2 + 2] = scl_raw[off : off + 2]
+            yield start, n, idx_raw, bytes(scl2_buf)
+            start += n
+
+    def stream_committed_index_keys(
+        self,
+        layer_idx: int,
+        chunk_blocks: Optional[int] = None,
+        device: Any = None,
+    ) -> Iterator[Tuple[int, Any, Any]]:
+        """Stream already-appended local `.idx` + `.scl` blocks during `repo_prefill` (O(1) RAM)."""
+        import torch
+
+        d_idx = self.config.indexer_head_dim
+        for start, n, idx_raw, scl2_raw in self.stream_committed_index_keys_raw(
+            layer_idx, chunk_blocks=chunk_blocks
+        ):
             idx_t = torch.frombuffer(bytearray(idx_raw), dtype=torch.int8).reshape(n, d_idx)
-            scl_u8 = torch.frombuffer(bytearray(scl_raw), dtype=torch.uint8).reshape(n, scl_stride)
-            idx_scales_t = scl_u8[:, idx_off : idx_off + 2].contiguous().view(torch.float16).reshape(n)
+            idx_scales_t = torch.frombuffer(bytearray(scl2_raw), dtype=torch.float16).reshape(n)
             if device is not None:
                 idx_t = idx_t.to(device=device)
                 idx_scales_t = idx_scales_t.to(device=device)
             yield start, idx_t, idx_scales_t
-            start += n
 
     def gather_committed_blocks(
         self,
@@ -1241,37 +1405,56 @@ class WriterSession:
                     else None
                 )
                 try:
+                    cached_n = self._ephemeral_idx_cached_blocks.get(li, 0)
+                    cached_idx = self._ephemeral_idx_cache.get(li)
+                    cached_scl2 = self._ephemeral_idx_scale_cache.get(li)
                     sb_done = 0
                     while sb_done < n_sboxes_delta:
                         sb_n = min(chunk_sboxes, n_sboxes_delta - sb_done)
                         blk_start = sb_done * sb_group
                         blk_n = sb_n * sb_group
-                        idx_raw = self._idx_writers[li].read_range(
-                            blk_start * idx_stride, blk_n * idx_stride
-                        )
-                        scl_raw = self._scl_writers[li].read_range(
-                            blk_start * scl_stride, blk_n * scl_stride
-                        )
-                        if cipher is not None:
-                            idx_tags = self._idx_tag_writers[li].read_range(
-                                blk_start * L4_TAG_RECORD_BYTES, blk_n * L4_TAG_RECORD_BYTES
+                        if (
+                            cached_idx is not None
+                            and cached_scl2 is not None
+                            and blk_start + blk_n <= cached_n
+                        ):
+                            idx_raw = memoryview(cached_idx)[
+                                blk_start * idx_stride : (blk_start + blk_n) * idx_stride
+                            ]
+                            scl_raw = memoryview(cached_scl2)[
+                                blk_start * 2 : (blk_start + blk_n) * 2
+                            ]
+                            cur_scl_stride = 2
+                            cur_scl_off = 0
+                        else:
+                            idx_raw = self._idx_writers[li].read_range(
+                                blk_start * idx_stride, blk_n * idx_stride
                             )
-                            scl_tags = self._scl_tag_writers[li].read_range(
-                                blk_start * L4_TAG_RECORD_BYTES, blk_n * L4_TAG_RECORD_BYTES
+                            scl_raw = self._scl_writers[li].read_range(
+                                blk_start * scl_stride, blk_n * scl_stride
                             )
-                            idx_raw = cipher.decrypt_records(
-                                self.partition_id, li, "idx", blk_start, idx_raw, idx_tags, idx_stride
-                            )
-                            scl_raw = cipher.decrypt_records(
-                                self.partition_id, li, "scl", blk_start, scl_raw, scl_tags, scl_stride
-                            )
+                            if cipher is not None:
+                                idx_tags = self._idx_tag_writers[li].read_range(
+                                    blk_start * L4_TAG_RECORD_BYTES, blk_n * L4_TAG_RECORD_BYTES
+                                )
+                                scl_tags = self._scl_tag_writers[li].read_range(
+                                    blk_start * L4_TAG_RECORD_BYTES, blk_n * L4_TAG_RECORD_BYTES
+                                )
+                                idx_raw = cipher.decrypt_records(
+                                    self.partition_id, li, "idx", blk_start, idx_raw, idx_tags, idx_stride
+                                )
+                                scl_raw = cipher.decrypt_records(
+                                    self.partition_id, li, "scl", blk_start, scl_raw, scl_tags, scl_stride
+                                )
+                            cur_scl_stride = scl_stride
+                            cur_scl_off = scl_idx_off
                         sb_bytes, built = compute_sound_superboxes_raw(
                             idx_bytes=idx_raw,
                             scl_bytes=scl_raw,
                             num_blocks=blk_n,
                             idx_dim=d_idx,
-                            scl_stride=scl_stride,
-                            scl_idx_scale_offset=scl_idx_off,
+                            scl_stride=cur_scl_stride,
+                            scl_idx_scale_offset=cur_scl_off,
                             group_size=sb_group,
                         )
                         if built != sb_n:
@@ -1280,7 +1463,13 @@ class WriterSession:
                             )
                         if cipher is not None and sb_tag_writer is not None:
                             sb_ct, sb_tags = cipher.encrypt_records(
-                                self.partition_id, li, "sbox", sb_done, sb_bytes, sb_rec_sz
+                                self.partition_id,
+                                li,
+                                "sbox",
+                                sb_done,
+                                sb_bytes,
+                                sb_rec_sz,
+                                write_epoch=self._write_epoch,
                             )
                             sb_writer.write(sb_ct)
                             sb_tag_writer.write(sb_tags)
@@ -1317,7 +1506,9 @@ class WriterSession:
             for path, meta in file_metadata.items():
                 merged_added_meta[str(path)] = dict(meta)
         if cipher is not None:
-            merged_added_meta[CRYPTO_METADATA_KEY] = cipher.make_metadata()
+            cmeta = cipher.make_metadata()
+            cmeta["write_epoch"] = int(self._write_epoch)
+            merged_added_meta[CRYPTO_METADATA_KEY] = cmeta
 
         resolved_ssm = self.ssm_checkpoint_path if ssm_checkpoint_path is None else str(ssm_checkpoint_path)
         layout = self.config.layout_signature()
@@ -1392,6 +1583,8 @@ class WriterSession:
 
         # Evict any stale LRU entries if this partition ID was previously invalidated & recreated.
         self._store._index_lru.evict_partition(self.partition_id)
+        # Release ephemeral build-only index cache unconditionally so serving overhead is 0 B.
+        self._release_ephemeral_index_cache()
         self._sealed = True
 
         return PartitionHandle(
@@ -1408,6 +1601,7 @@ class WriterSession:
         if self._sealed or self._aborted:
             return
         self._aborted = True
+        self._release_ephemeral_index_cache()
         for group in (
             self._kv_writers,
             self._idx_writers,
@@ -1918,10 +2112,10 @@ class ReaderHandle:
                 )
             return
 
-        for seg_idx, g_start, count in merged:
+        def _read_span(span: Tuple[int, int, int]) -> Tuple[int, int, bytes, bytes, int, int]:
+            seg_idx, g_start, count = span
             seg_fds = self._segments[seg_idx]
             local_start = g_start - seg_fds.segment.start_block
-            t0 = time.perf_counter()
             idx_raw, idx_aligned = self._read_aligned_slice(
                 seg_fds.idx_fds[li], local_start * idx_stride, count * idx_stride
             )
@@ -1945,8 +2139,23 @@ class ReaderHandle:
                 scl_raw = cipher.decrypt_records(
                     seg_fds.segment.partition_id, li, "scl", local_start, scl_raw, scl_tags, scl_stride
                 )
-            self._record_io(reads, total_aligned, (time.perf_counter() - t0) * 1000.0)
-            yield g_start, count, idx_raw, scl_raw
+            return g_start, count, idx_raw, scl_raw, reads, total_aligned
+
+        if len(merged) <= 2 or self.config.io_workers <= 1:
+            for span in merged:
+                t0 = time.perf_counter()
+                g_start, count, idx_raw, scl_raw, reads, total_aligned = _read_span(span)
+                self._record_io(reads, total_aligned, (time.perf_counter() - t0) * 1000.0)
+                yield g_start, count, idx_raw, scl_raw
+        else:
+            t0 = time.perf_counter()
+            futs = [self._store._executor.submit(_read_span, span) for span in merged]
+            results = [fut.result() for fut in futs]
+            total_reads = sum(r[4] for r in results)
+            total_aligned = sum(r[5] for r in results)
+            self._record_io(total_reads, total_aligned, (time.perf_counter() - t0) * 1000.0)
+            for g_start, count, idx_raw, scl_raw, _, _ in results:
+                yield g_start, count, idx_raw, scl_raw
 
     def stream_index_keys_for_ranges(
         self,
@@ -2340,12 +2549,34 @@ class ReaderHandle:
 
         return results
 
+    @staticmethod
+    def _coalesce_located_extents(
+        located: Sequence[Tuple[int, int, int]],
+        max_extent_blocks: int,
+    ) -> List[Tuple[int, int, int, int]]:
+        """Coalesce consecutive contiguous blocks within one segment into bounded O(1) extents.
+
+        Returns ``[(out_start, seg_idx, local_start, count), ...]`` preserving exact caller
+        order and stopping at every hole, segment boundary, duplicate, out-of-order jump,
+        or ``max_extent_blocks`` bound (default 64 blocks = 256 KiB scratch).
+        """
+        limit = max(1, int(max_extent_blocks))
+        extents: List[Tuple[int, int, int, int]] = []
+        for out_idx, (_, seg_idx, local_bid) in enumerate(located):
+            if extents:
+                p_out, p_seg, p_local, p_cnt = extents[-1]
+                if p_seg == seg_idx and p_local + p_cnt == local_bid and p_cnt < limit:
+                    extents[-1] = (p_out, p_seg, p_local, p_cnt + 1)
+                    continue
+            extents.append((out_idx, seg_idx, local_bid, 1))
+        return extents
+
     def gather_blocks_raw(
         self,
         layer_idx: int,
         block_ids: Sequence[int],
     ) -> Tuple[bytes, bytes]:
-        """Pure-stdlib concurrent ``QD=io_workers`` gather returning ``(kv_bytes, scl_bytes)``."""
+        """Pure-stdlib concurrent ``QD=io_workers`` extent-coalesced gather returning ``(kv_bytes, scl_bytes)``."""
         li = self._validate_open_and_layer(layer_idx)
         cipher = self._require_active_cipher()
         n = len(block_ids)
@@ -2363,46 +2594,59 @@ class ReaderHandle:
         )
 
         kv_stride = self.config.kv_block_bytes
-        kv_results: List[bytes] = [b""] * n
+        extents = self._coalesce_located_extents(located, self.config.max_extent_blocks)
+        extent_results: List[bytes] = [b""] * len(extents)
 
-        def _read_kv_block(task: Tuple[int, int, int]) -> Tuple[int, int]:
-            out_idx, seg_idx, local_bid = task
+        def _read_kv_extent(ext_idx: int, extent: Tuple[int, int, int, int]) -> None:
+            out_start, seg_idx, local_start, cnt = extent
             seg_fds = self._segments[seg_idx]
             fd = seg_fds.kv_fds[li]
-            offset = local_bid * kv_stride
-            with self._store._bounce_pool.acquire(kv_stride) as buf:
-                got = self._pread_aligned_with_fallback(buf, fd, offset, kv_stride)
-                if got < kv_stride:
+            offset = local_start * kv_stride
+            nbytes = cnt * kv_stride
+            with self._store._bounce_pool.acquire(nbytes) as buf:
+                got = self._pread_aligned_with_fallback(buf, fd, offset, nbytes)
+                if got < nbytes:
                     raise PartitionTamperError(
-                        f"Short O_DIRECT read on .kv block={local_bid}: got {got} < {kv_stride}"
+                        f"Short O_DIRECT read on .kv extent block={local_start} count={cnt}: got {got} < {nbytes}"
                     )
-                raw_blk = buf.read_bytes(kv_stride)
+                raw_ext = buf.read_bytes(nbytes)
             if cipher is not None and kv_tags is not None:
-                raw_blk = cipher.decrypt_record(
-                    seg_fds.segment.partition_id,
-                    li,
-                    "kv",
-                    local_bid,
-                    raw_blk,
-                    kv_tags[out_idx],
-                    expected_len=kv_stride,
-                )
-            kv_results[out_idx] = raw_blk
-            return 1, kv_stride
+                if cnt == 1:
+                    raw_ext = cipher.decrypt_record(
+                        seg_fds.segment.partition_id,
+                        li,
+                        "kv",
+                        local_start,
+                        raw_ext,
+                        kv_tags[out_start],
+                        expected_len=kv_stride,
+                    )
+                else:
+                    tag_blob = b"".join(kv_tags[out_start : out_start + cnt])
+                    raw_ext = cipher.decrypt_records(
+                        seg_fds.segment.partition_id,
+                        li,
+                        "kv",
+                        local_start,
+                        raw_ext,
+                        tag_blob,
+                        kv_stride,
+                    )
+            extent_results[ext_idx] = raw_ext
 
         t0 = time.perf_counter()
-        tasks = [(out_idx, seg_idx, local_bid) for out_idx, (_, seg_idx, local_bid) in enumerate(located)]
-        if n <= 2 or self.config.io_workers <= 1:
-            for task in tasks:
-                _read_kv_block(task)
+        if len(extents) <= 2 or self.config.io_workers <= 1:
+            for ei, ext in enumerate(extents):
+                _read_kv_extent(ei, ext)
         else:
-            futs = [self._store._executor.submit(_read_kv_block, task) for task in tasks]
+            futs = [self._store._executor.submit(_read_kv_extent, ei, ext) for ei, ext in enumerate(extents)]
             for fut in futs:
                 fut.result()
-        self._record_io(n, n * kv_stride, (time.perf_counter() - t0) * 1000.0)
+        self._record_io(len(extents), n * kv_stride, (time.perf_counter() - t0) * 1000.0)
 
         scl_records = self._gather_scl_records_raw(li, located)
-        return b"".join(kv_results), b"".join(scl_records)
+        self._require_active_cipher()
+        return b"".join(extent_results), b"".join(scl_records)
 
     def gather_blocks(
         self,
@@ -2411,7 +2655,7 @@ class ReaderHandle:
         device: Any = None,
         h2d_stream: Any = None,
     ) -> Tuple[Any, Any, Any, Any]:
-        """Gather selected 4-token KV blocks via parallel ``QD=io_workers`` ``O_DIRECT`` ``preadv``.
+        """Gather selected 4-token KV blocks via parallel ``QD=io_workers`` extent-coalesced ``O_DIRECT`` ``preadv``.
 
         Returns ``(k_i8, v_i8, k_scales, v_scales)``:
         - ``k_i8``: ``int8`` tensor ``[N, G, B, D]``
@@ -2459,48 +2703,73 @@ class ReaderHandle:
         half_kv = cfg.kv_half_raw_bytes
         k_base_ptr = k_host.data_ptr()
         v_base_ptr = v_host.data_ptr()
+        extents = self._coalesce_located_extents(located, cfg.max_extent_blocks)
 
-        def _read_kv_into_host(task: Tuple[int, int, int]) -> None:
-            out_idx, seg_idx, local_bid = task
+        def _read_kv_extent_into_host(extent: Tuple[int, int, int, int]) -> None:
+            out_start, seg_idx, local_start, cnt = extent
             seg_fds = self._segments[seg_idx]
             fd = seg_fds.kv_fds[li]
-            offset = local_bid * kv_stride
-            with self._store._bounce_pool.acquire(kv_stride) as buf:
-                got = self._pread_aligned_with_fallback(buf, fd, offset, kv_stride)
-                if got < kv_stride:
+            offset = local_start * kv_stride
+            nbytes = cnt * kv_stride
+            with self._store._bounce_pool.acquire(nbytes) as buf:
+                got = self._pread_aligned_with_fallback(buf, fd, offset, nbytes)
+                if got < nbytes:
                     raise PartitionTamperError(
-                        f"Short O_DIRECT read on .kv block={local_bid}: got {got} < {kv_stride}"
+                        f"Short O_DIRECT read on .kv extent block={local_start} count={cnt}: got {got} < {nbytes}"
                     )
                 if cipher is not None and kv_tags is not None:
-                    pt = cipher.decrypt_record(
-                        seg_fds.segment.partition_id,
-                        li,
-                        "kv",
-                        local_bid,
-                        buf.read_bytes(kv_stride),
-                        kv_tags[out_idx],
-                        expected_len=kv_stride,
-                    )
-                    ctypes.memmove(k_base_ptr + out_idx * half_kv, pt, half_kv)
-                    ctypes.memmove(v_base_ptr + out_idx * half_kv, pt[half_kv : 2 * half_kv], half_kv)
+                    if cnt == 1:
+                        pt = cipher.decrypt_record(
+                            seg_fds.segment.partition_id,
+                            li,
+                            "kv",
+                            local_start,
+                            buf.read_bytes(kv_stride),
+                            kv_tags[out_start],
+                            expected_len=kv_stride,
+                        )
+                    else:
+                        tag_blob = b"".join(kv_tags[out_start : out_start + cnt])
+                        pt = cipher.decrypt_records(
+                            seg_fds.segment.partition_id,
+                            li,
+                            "kv",
+                            local_start,
+                            buf.read_bytes(nbytes),
+                            tag_blob,
+                            kv_stride,
+                        )
+                    pt_mv = memoryview(pt)
+                    for j in range(cnt):
+                        row = out_start + j
+                        rec_off = j * kv_stride
+                        ctypes.memmove(k_base_ptr + row * half_kv, bytes(pt_mv[rec_off : rec_off + half_kv]), half_kv)
+                        ctypes.memmove(
+                            v_base_ptr + row * half_kv,
+                            bytes(pt_mv[rec_off + half_kv : rec_off + 2 * half_kv]),
+                            half_kv,
+                        )
                 else:
-                    # Each worker writes to a strictly disjoint row in k_host / v_host.
-                    buf.copy_to_ptr(k_base_ptr + out_idx * half_kv, half_kv, src_offset=0)
-                    buf.copy_to_ptr(v_base_ptr + out_idx * half_kv, half_kv, src_offset=half_kv)
+                    # Each worker writes to strictly disjoint rows in k_host / v_host.
+                    for j in range(cnt):
+                        row = out_start + j
+                        rec_off = j * kv_stride
+                        buf.copy_to_ptr(k_base_ptr + row * half_kv, half_kv, src_offset=rec_off)
+                        buf.copy_to_ptr(v_base_ptr + row * half_kv, half_kv, src_offset=rec_off + half_kv)
 
         t0 = time.perf_counter()
-        tasks = [(out_idx, seg_idx, local_bid) for out_idx, (_, seg_idx, local_bid) in enumerate(located)]
-        if n <= 2 or cfg.io_workers <= 1:
-            for task in tasks:
-                _read_kv_into_host(task)
+        if len(extents) <= 2 or cfg.io_workers <= 1:
+            for ext in extents:
+                _read_kv_extent_into_host(ext)
         else:
-            futs = [self._store._executor.submit(_read_kv_into_host, task) for task in tasks]
+            futs = [self._store._executor.submit(_read_kv_extent_into_host, ext) for ext in extents]
             for fut in futs:
                 fut.result()
-        self._record_io(n, n * kv_stride, (time.perf_counter() - t0) * 1000.0)
+        self._record_io(len(extents), n * kv_stride, (time.perf_counter() - t0) * 1000.0)
 
         # Populate scale tensors from deduplicated 4 KiB-aligned .scl reads (or LRU).
         scl_records = self._gather_scl_records_raw(li, located)
+        self._require_active_cipher()
         half_scl = cfg.scl_kv_half_bytes
         ks_base_ptr = ks_host.data_ptr()
         vs_base_ptr = vs_host.data_ptr()

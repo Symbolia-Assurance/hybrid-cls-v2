@@ -45,6 +45,8 @@ from .config import (
     ceil_4096,
     ceil_align,
     compute_staggered_refresh_phases,
+    count_merged_spans,
+    plan_exact_cold_block_tiles,
 )
 from .crypto import (
     CRYPTO_METADATA_KEY,
@@ -160,6 +162,8 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "HKVConnectorTelemetry": (".vllm_v1_connector", "HKVConnectorTelemetry"),
     "HKVvLLMConnector": (".vllm_v1_connector", "HKVvLLMConnector"),
     "compute_session_key": (".vllm_v1_connector", "compute_session_key"),
+    "sign_kv_transfer_params": (".vllm_v1_connector", "sign_kv_transfer_params"),
+    "verify_kv_transfer_params_auth": (".vllm_v1_connector", "verify_kv_transfer_params_auth"),
     # shared_page_cache (v1.2.0 MFlashKV-inspired HMAC-isolated shared GPU page cache)
     "CachedPageKey": (".shared_page_cache", "CachedPageKey"),
     "PageCacheBudgetError": (".shared_page_cache", "PageCacheBudgetError"),
@@ -201,6 +205,10 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
         ".speculative_dflash",
         "build_vllm_dflash2_speculative_config",
     ),
+    "build_bounded_dflash2_draft_overlay": (
+        ".speculative_dflash",
+        "build_bounded_dflash2_draft_overlay",
+    ),
     "load_dflash2_drafter": (".speculative_dflash", "load_dflash2_drafter"),
 }
 
@@ -225,6 +233,8 @@ __all__ = [
     "ceil_align",
     "ceil_4096",
     "compute_staggered_refresh_phases",
+    "count_merged_spans",
+    "plan_exact_cold_block_tiles",
     # crypto (HorizonKV v0.3.0 MIT AES-256-GCM AEAD + instant crypto-shredding)
     "CRYPTO_METADATA_KEY",
     "L4_BLOB_MAGIC",

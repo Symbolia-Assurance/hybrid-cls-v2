@@ -60,6 +60,8 @@ from dataclasses import dataclass, field
 import importlib
 import json
 import math
+import os
+from pathlib import Path
 import time
 from typing import (
     Any,
@@ -513,8 +515,9 @@ def build_vllm_dflash2_speculative_config(
         "model": c.model_id,
         "num_speculative_tokens": c.num_speculative_tokens,
         "draft_sample_method": c.draft_sample_method,
-        "draft_temperature_scale": c.draft_temperature_scale,
     }
+    if c.draft_sample_method == "probabilistic":
+        speculative_config["draft_temperature_scale"] = c.draft_temperature_scale
     cli_args: List[str] = [
         "--hf-overrides",
         json.dumps(hf_overrides, separators=(",", ":"), sort_keys=True),
@@ -528,6 +531,69 @@ def build_vllm_dflash2_speculative_config(
         "block_size": c.block_size,
         "cli_args": cli_args,
     }
+
+
+def build_bounded_dflash2_draft_overlay(
+    source_draft_dir: Union[str, Path],
+    overlay_dir: Union[str, Path],
+    *,
+    max_position_embeddings: int = 131072,
+) -> Path:
+    """Create a read-only symlink overlay of a DFlash 2 draft snapshot with bounded RoPE positions.
+
+    Rewrites ONLY ``transformer_layer_config.max_position_embeddings`` in a fresh copy of
+    ``config.json`` (default ``1,048,576 -> 131,072``), cutting DFlash 2 MRotaryEmbedding
+    initialization overhead cleanly (4.00 GiB -> 0.25–0.50 GiB) without mutating the
+    immutable HF cache snapshot or changing any retained position entries.
+    """
+    cap = _require_int(max_position_embeddings, "max_position_embeddings", min_val=256)
+    src = Path(source_draft_dir)
+    if not src.is_dir():
+        raise FileNotFoundError(f"DFlash 2 draft snapshot directory not found: {src}")
+    cfg_path = src / "config.json"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"DFlash 2 draft config.json missing in {src}")
+
+    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_cfg, dict):
+        raise ValueError(f"Expected JSON object in {cfg_path}")
+    tlc = raw_cfg.get("transformer_layer_config")
+    if not isinstance(tlc, dict) or "max_position_embeddings" not in tlc:
+        raise ValueError(
+            f"Unexpected DFlash 2 draft config schema in {cfg_path}: "
+            "missing transformer_layer_config.max_position_embeddings"
+        )
+    orig_max = int(tlc["max_position_embeddings"])
+    if cap > orig_max:
+        raise ValueError(
+            f"Requested max_position_embeddings ({cap}) exceeds source draft limit ({orig_max})"
+        )
+
+    dst = Path(overlay_dir)
+    dst.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(dst, 0o700)
+    except OSError:
+        pass
+
+    patched = json.loads(json.dumps(raw_cfg))
+    patched["transformer_layer_config"]["max_position_embeddings"] = cap
+    dst_cfg = dst / "config.json"
+    dst_cfg.write_text(json.dumps(patched, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        os.chmod(dst_cfg, 0o600)
+    except OSError:
+        pass
+
+    for entry in sorted(src.iterdir(), key=lambda p: p.name):
+        if entry.name == "config.json":
+            continue
+        link_path = dst / entry.name
+        if link_path.exists() or link_path.is_symlink():
+            link_path.unlink()
+        link_path.symlink_to(entry.resolve(strict=True))
+
+    return dst
 
 
 # ---------------------------------------------------------------------------

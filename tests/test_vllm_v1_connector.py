@@ -67,6 +67,7 @@ from hkv_cuda_l4 import (  # noqa: E402
     PartitionTamperError,
     compute_session_key,
     pack_hot_state_bundle,
+    sign_kv_transfer_params,
 )
 
 try:
@@ -392,12 +393,13 @@ class TestLifecycleRegistryAndPinEviction(unittest.TestCase):
             req = SimpleNamespace(
                 request_id="req-load-1",
                 num_prompt_tokens=32,
-                kv_transfer_params={
-                    "tenant_id": "tenant-alpha",
-                    "repo_id": "repo-core",
-                    "commit_sha": "commit-001",
-                    "indexer_patch_sha256": "sha_v1",
-                },
+                kv_transfer_params=sign_kv_transfer_params(
+                    sched.hkv_config.hmac_secret,
+                    tenant_id="tenant-alpha",
+                    repo_id="repo-core",
+                    commit_sha="commit-001",
+                    indexer_patch_sha256="sha_v1",
+                ),
             )
             matched, load_async = sched.get_num_new_matched_tokens(req, num_computed_tokens=4)
             self.assertFalse(load_async)
@@ -476,12 +478,13 @@ class TestLifecycleRegistryAndPinEviction(unittest.TestCase):
             req = SimpleNamespace(
                 request_id="req-pin-1",
                 num_prompt_tokens=32,
-                kv_transfer_params={
-                    "tenant_id": "tenant-pin",
-                    "repo_id": "repo-pin",
-                    "commit_sha": "c-pin",
-                    "indexer_patch_sha256": "sha_v1",
-                },
+                kv_transfer_params=sign_kv_transfer_params(
+                    conn.hkv_config.hmac_secret,
+                    tenant_id="tenant-pin",
+                    repo_id="repo-pin",
+                    commit_sha="c-pin",
+                    indexer_patch_sha256="sha_v1",
+                ),
             )
             matched, _ = conn.get_num_new_matched_tokens(req, 0)
             self.assertEqual(matched, 16)
@@ -557,22 +560,24 @@ class TestLifecycleRegistryAndPinEviction(unittest.TestCase):
             req_a = SimpleNamespace(
                 request_id="req-a",
                 num_prompt_tokens=32,
-                kv_transfer_params={
-                    "tenant_id": "t-reload",
-                    "repo_id": "r-reload",
-                    "commit_sha": "c-a",
-                    "indexer_patch_sha256": "sha_v1",
-                },
+                kv_transfer_params=sign_kv_transfer_params(
+                    conn.hkv_config.hmac_secret,
+                    tenant_id="t-reload",
+                    repo_id="r-reload",
+                    commit_sha="c-a",
+                    indexer_patch_sha256="sha_v1",
+                ),
             )
             req_b = SimpleNamespace(
                 request_id="req-b",
                 num_prompt_tokens=32,
-                kv_transfer_params={
-                    "tenant_id": "t-reload",
-                    "repo_id": "r-reload",
-                    "commit_sha": "c-b",
-                    "indexer_patch_sha256": "sha_v1",
-                },
+                kv_transfer_params=sign_kv_transfer_params(
+                    conn.hkv_config.hmac_secret,
+                    tenant_id="t-reload",
+                    repo_id="r-reload",
+                    commit_sha="c-b",
+                    indexer_patch_sha256="sha_v1",
+                ),
             )
 
             # Step 1: load req-a
@@ -662,12 +667,13 @@ class TestConcurrent16WayMultiTenantBatching(unittest.TestCase):
                 req = SimpleNamespace(
                     request_id=rid,
                     num_prompt_tokens=64,
-                    kv_transfer_params={
-                        "tenant_id": tid,
-                        "repo_id": f"repo-{t_idx}",
-                        "commit_sha": f"commit-{t_idx}",
-                        "indexer_patch_sha256": "sha_prod_v1",
-                    },
+                    kv_transfer_params=sign_kv_transfer_params(
+                        conn.hkv_config.hmac_secret,
+                        tenant_id=tid,
+                        repo_id=f"repo-{t_idx}",
+                        commit_sha=f"commit-{t_idx}",
+                        indexer_patch_sha256="sha_prod_v1",
+                    ),
                 )
                 requests.append(req)
                 req_to_tenant[rid] = tid
@@ -852,22 +858,24 @@ class TestIncrementalUpdateDiffTombstoneSafety(unittest.TestCase):
             req_parent = SimpleNamespace(
                 request_id="req-parent-c0",
                 num_prompt_tokens=64,
-                kv_transfer_params={
-                    "tenant_id": "tenant-diff",
-                    "repo_id": "repo-diff",
-                    "commit_sha": "c0",
-                    "indexer_patch_sha256": "sha_diff_v1",
-                },
+                kv_transfer_params=sign_kv_transfer_params(
+                    conn.hkv_config.hmac_secret,
+                    tenant_id="tenant-diff",
+                    repo_id="repo-diff",
+                    commit_sha="c0",
+                    indexer_patch_sha256="sha_diff_v1",
+                ),
             )
             req_child = SimpleNamespace(
                 request_id="req-child-c1",
                 num_prompt_tokens=64,
-                kv_transfer_params={
-                    "tenant_id": "tenant-diff",
-                    "repo_id": "repo-diff",
-                    "commit_sha": "c1",
-                    "indexer_patch_sha256": "sha_diff_v1",
-                },
+                kv_transfer_params=sign_kv_transfer_params(
+                    conn.hkv_config.hmac_secret,
+                    tenant_id="tenant-diff",
+                    repo_id="repo-diff",
+                    commit_sha="c1",
+                    indexer_patch_sha256="sha_diff_v1",
+                ),
             )
             m_p, _ = conn.get_num_new_matched_tokens(req_parent, 0)
             m_c, _ = conn.get_num_new_matched_tokens(req_child, 0)
@@ -1010,12 +1018,13 @@ class TestFailClosedIndexerVersionAndTamperContainment(unittest.TestCase):
             req_v2 = SimpleNamespace(
                 request_id="req-v2",
                 num_prompt_tokens=32,
-                kv_transfer_params={
-                    "tenant_id": "tenant-sec",
-                    "repo_id": "repo-sec",
-                    "commit_sha": "c0",
-                    "indexer_patch_sha256": "sha_v2",
-                },
+                kv_transfer_params=sign_kv_transfer_params(
+                    conn_v2.hkv_config.hmac_secret,
+                    tenant_id="tenant-sec",
+                    repo_id="repo-sec",
+                    commit_sha="c0",
+                    indexer_patch_sha256="sha_v2",
+                ),
             )
             matched_v2, _ = conn_v2.get_num_new_matched_tokens(req_v2, 0)
             self.assertEqual(matched_v2, 0)
@@ -1136,12 +1145,13 @@ class TestFailClosedIndexerVersionAndTamperContainment(unittest.TestCase):
                 req = SimpleNamespace(
                     request_id=f"req-t-{i:02d}",
                     num_prompt_tokens=64,
-                    kv_transfer_params={
-                        "tenant_id": tid,
-                        "repo_id": repo_id,
-                        "commit_sha": cid,
-                        "indexer_patch_sha256": "sha_sec_v1",
-                    },
+                    kv_transfer_params=sign_kv_transfer_params(
+                        conn.hkv_config.hmac_secret,
+                        tenant_id=tid,
+                        repo_id=repo_id,
+                        commit_sha=cid,
+                        indexer_patch_sha256="sha_sec_v1",
+                    ),
                 )
                 batch_reqs.append((req, tid, cid))
                 matched, _ = conn.get_num_new_matched_tokens(req, 0)
@@ -1197,12 +1207,13 @@ class TestFailClosedIndexerVersionAndTamperContainment(unittest.TestCase):
             req_strict = SimpleNamespace(
                 request_id="req-strict-tamper",
                 num_prompt_tokens=64,
-                kv_transfer_params={
-                    "tenant_id": "tenant-3",
-                    "repo_id": "repo-3",
-                    "commit_sha": "c-tampered-3",
-                    "indexer_patch_sha256": "sha_sec_v1",
-                },
+                kv_transfer_params=sign_kv_transfer_params(
+                    conn.hkv_config.hmac_secret,
+                    tenant_id="tenant-3",
+                    repo_id="repo-3",
+                    commit_sha="c-tampered-3",
+                    indexer_patch_sha256="sha_sec_v1",
+                ),
             )
             m_s, _ = conn.get_num_new_matched_tokens(req_strict, 0)
             conn.update_state_after_alloc(req_strict, [0, 1], m_s)
@@ -1338,12 +1349,13 @@ class TestPagedRestorePrefixImmutability(unittest.TestCase):
                 req = SimpleNamespace(
                     request_id=f"req-paged-{case_idx}",
                     num_prompt_tokens=64,
-                    kv_transfer_params={
-                        "tenant_id": "tenant-paged",
-                        "repo_id": "repo-paged",
-                        "commit_sha": "c-paged",
-                        "indexer_patch_sha256": "sha_paged_v1",
-                    },
+                    kv_transfer_params=sign_kv_transfer_params(
+                        conn.hkv_config.hmac_secret,
+                        tenant_id="tenant-paged",
+                        repo_id="repo-paged",
+                        commit_sha="c-paged",
+                        indexer_patch_sha256="sha_paged_v1",
+                    ),
                 )
                 matched, _ = conn.get_num_new_matched_tokens(req, num_computed_tokens=num_computed)
                 self.assertEqual(matched, 32 - num_computed)
@@ -1439,12 +1451,13 @@ class TestPagedRestorePrefixImmutability(unittest.TestCase):
             req = SimpleNamespace(
                 request_id="torch-load-1",
                 num_prompt_tokens=64,
-                kv_transfer_params={
-                    "tenant_id": "tenant-torch",
-                    "repo_id": "repo-torch",
-                    "commit_sha": "c-torch",
-                    "indexer_patch_sha256": "sha_paged_v1",
-                },
+                kv_transfer_params=sign_kv_transfer_params(
+                    conn.hkv_config.hmac_secret,
+                    tenant_id="tenant-torch",
+                    repo_id="repo-torch",
+                    commit_sha="c-torch",
+                    indexer_patch_sha256="sha_paged_v1",
+                ),
             )
             matched, _ = conn.get_num_new_matched_tokens(req, num_computed_tokens=6)
             self.assertEqual(matched, 18)

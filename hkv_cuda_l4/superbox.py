@@ -333,7 +333,8 @@ def select_superboxes_dc_box_torch(
     sink_sboxes: int = 8,
     local_sboxes: int = 4,
     active_sbox_mask: Optional[Sequence[bool]] = None,
-) -> List[int]:
+    return_max_omitted_ub: bool = False,
+) -> Union[List[int], Tuple[List[int], float]]:
     """GPU/CPU vectorized Dual-Channel (``UB ∪ Midpoint``) Level-2 Super-Box selector.
 
     Selects up to ``top_sboxes`` candidate Super-Boxes (half from sound upper
@@ -341,6 +342,11 @@ def select_superboxes_dc_box_torch(
     ``sink_sboxes`` and last ``local_sboxes`` active Super-Boxes. Any Super-Box
     whose entire block range is tombstoned (``active_sbox_mask[i] is False``) is
     masked to ``-inf`` before selection.
+
+    When ``return_max_omitted_ub=True``, returns ``(selected_ids, max_omitted_ub)``
+    where ``max_omitted_ub`` is the maximum Higham-certified upper bound across all
+    unselected active Super-Boxes (``-inf`` when every active Super-Box is selected),
+    allowing the caller to certify exact top-K equivalence fail-closed.
     """
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
@@ -348,7 +354,7 @@ def select_superboxes_dc_box_torch(
     n_sb = int(num_sboxes)
     d = int(idx_dim)
     if n_sb <= 0:
-        return []
+        return ([], -float("inf")) if return_max_omitted_ub else []
     rec_sz = sbox_record_bytes(d)
     if len(sbox_bytes) < n_sb * rec_sz:
         raise PartitionTamperError(f"Truncated sbox data: {len(sbox_bytes)} < {n_sb * rec_sz}")
@@ -367,6 +373,8 @@ def select_superboxes_dc_box_torch(
     bmid = (bmin + bmax) * 0.5
 
     q_f = q_idx.to(torch.float32)  # [H_idx, S, D]
+    if not bool(torch.isfinite(q_f).all().item()):
+        raise ValueError("select_superboxes_dc_box_torch received non-finite q_idx")
     inv_sqrt_d = 1.0 / math.sqrt(float(d))
     c_d = higham_margin_coeff(d)
 
@@ -388,7 +396,11 @@ def select_superboxes_dc_box_torch(
     mid_act = F.relu(mid_raw)
     if q_weights is not None:
         w_f = q_weights.to(device=device, dtype=torch.float32).unsqueeze(-1)
-        ub_act = ub_act * w_f
+        if not bool(torch.isfinite(w_f).all().item()):
+            raise ValueError("select_superboxes_dc_box_torch received non-finite q_weights")
+        # Sign-aware sound upper bound: since relu(dot) >= 0, for w >= 0 we have w*relu(dot) <= w*ub_act,
+        # while for w < 0 we have w*relu(dot) <= 0.0 (multiplying ub_act by negative w reverses the bound!).
+        ub_act = torch.where(w_f >= 0.0, ub_act * w_f, torch.zeros_like(ub_act))
         mid_act = mid_act * w_f
 
     ub_agg = ub_act.sum(dim=0).amax(dim=0)    # [n_sb]
@@ -425,7 +437,20 @@ def select_superboxes_dc_box_torch(
         if math.isfinite(val):
             selected.add(int(idx))
 
-    return sorted(selected)
+    selected_sorted = sorted(selected)
+    if not return_max_omitted_ub:
+        return selected_sorted
+
+    omitted_mask = torch.ones((n_sb,), dtype=torch.bool, device=device)
+    if selected_sorted:
+        omitted_mask[torch.tensor(selected_sorted, dtype=torch.long, device=device)] = False
+    if active_sbox_mask is not None:
+        omitted_mask &= torch.tensor([bool(v) for v in active_sbox_mask], dtype=torch.bool, device=device)
+    if bool(omitted_mask.any().item()):
+        max_omitted_ub = float(ub_agg[omitted_mask].max().item())
+    else:
+        max_omitted_ub = -float("inf")
+    return selected_sorted, max_omitted_ub
 
 
 # ---------------------------------------------------------------------------

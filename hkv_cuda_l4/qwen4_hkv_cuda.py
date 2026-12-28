@@ -65,7 +65,12 @@ from .async_prefetch import (
     build_lookahead_schedule,
 )
 from .compactor import PrePrefillCompactor, apply_pre_prefill_compactor
-from .config import HKVCudaL4Config, compute_staggered_refresh_phases
+from .config import (
+    HKVCudaL4Config,
+    compute_staggered_refresh_phases,
+    count_merged_spans,
+    plan_exact_cold_block_tiles,
+)
 from .crypto import L4_BLOB_MAGIC, L4IntegrityError, L4SessionCipher
 from .diff_manifest import FileBlockManifest, PartitionTamperError
 from .nvme_store import NVMeL4BlockStore, PartitionHandle, ReaderHandle, WriterSession
@@ -1324,6 +1329,8 @@ class QueryDeltaCache:
         self.used_hot_state_bundle: bool = False
         self.sbox_pruned_refreshes: int = 0
         self.sbox_blocks_scanned: int = 0
+        self.sbox_fragmentation_fallbacks: int = 0
+        self.sbox_certificate_fallbacks: int = 0
 
     @property
     def current_pos_offset(self) -> int:
@@ -2412,11 +2419,24 @@ class Qwen4HKVCudaEngine:
         k_select = min(base_k, live_blocks)
         tombstoned = reader.manifest.tombstoned_blocks
 
+        if q_weights is not None:
+            if not bool(torch.isfinite(q_weights).all().item()):
+                raise ValueError("Non-finite q_weights passed to _score_and_select_blocks")
+            has_negative_weight = bool((q_weights < 0).any().item())
+        else:
+            has_negative_weight = False
+        if not bool(torch.isfinite(q_idx).all().item()):
+            raise ValueError("Non-finite q_idx passed to _score_and_select_blocks")
+
         use_sbox = (
             int(q_idx.shape[1]) == 1
             and reader.has_superboxes
             and reader.total_superboxes >= int(self.config.sbox_activation_min_sboxes)
+            and not has_negative_weight
         )
+        max_omitted_ub = -float("inf")
+        has_omitted_sbox = False
+        used_sbox_path = False
         if use_sbox:
             sb_bytes, sbox_spans, tail_spans = reader.read_superboxes_raw(dense_li)
             n_sb = len(sbox_spans)
@@ -2424,7 +2444,7 @@ class Qwen4HKVCudaEngine:
                 any(b not in tombstoned for b in range(g_start, g_start + cnt))
                 for _seg_i, g_start, cnt in sbox_spans
             ]
-            cand_sb_ids = select_superboxes_dc_box_torch(
+            cand_sb_ids, max_omitted_ub = select_superboxes_dc_box_torch(
                 q_idx=q_idx,
                 q_weights=q_weights,
                 sbox_bytes=sb_bytes,
@@ -2434,14 +2454,23 @@ class Qwen4HKVCudaEngine:
                 sink_sboxes=8,
                 local_sboxes=4,
                 active_sbox_mask=active_mask,
+                return_max_omitted_ub=True,
             )
+            active_total = sum(1 for a in active_mask if a)
+            has_omitted_sbox = len(cand_sb_ids) < active_total
             cand_spans: List[Tuple[int, int, int]] = [sbox_spans[i] for i in cand_sb_ids]
             cand_spans.extend(tail_spans)
-            query_cache.sbox_pruned_refreshes += 1
-            query_cache.sbox_blocks_scanned += sum(cnt for _si, _gs, cnt in cand_spans)
-            idx_stream = reader.stream_index_keys_for_ranges(
-                dense_li, cand_spans, device=q_idx.device
-            )
+            merged_runs = count_merged_spans(cand_spans)
+            if merged_runs > int(self.config.sbox_max_merged_runs):
+                query_cache.sbox_fragmentation_fallbacks += 1
+                idx_stream = reader.stream_index_keys(
+                    dense_li, chunk_blocks=self.config.idx_stream_chunk_blocks, device=q_idx.device
+                )
+            else:
+                used_sbox_path = True
+                idx_stream = reader.stream_index_keys_for_ranges(
+                    dense_li, cand_spans, device=q_idx.device
+                )
         else:
             idx_stream = reader.stream_index_keys(
                 dense_li, chunk_blocks=self.config.idx_stream_chunk_blocks, device=q_idx.device
@@ -2454,6 +2483,38 @@ class Qwen4HKVCudaEngine:
             k_top=k_select,
             invalid_blk_mask=query_cache.invalid_blk_mask,
         )
+
+        # Fail-closed DC-Box exact top-K certificate: whenever any active Super-Box was omitted,
+        # require >= k_select finite live winners and max_omitted_ub strictly < min(retained)
+        # (non-finite ub or equal-score ties at the cutoff MUST fall back to exact full scan).
+        if used_sbox_path and self.config.sbox_require_exact_certificate and has_omitted_sbox:
+            finite_now = (
+                torch.isfinite(top_vals[0]) & (top_ids[0] >= 0) & (top_ids[0] < total_blocks)
+                if top_vals.numel() > 0
+                else torch.empty((0,), dtype=torch.bool, device=q_idx.device)
+            )
+            live_vals_now = top_vals[0][finite_now] if top_vals.numel() > 0 else top_vals.reshape(-1)
+            kth_score = (
+                float(live_vals_now.min().item())
+                if int(live_vals_now.numel()) >= k_select
+                else -float("inf")
+            )
+            if (not math.isfinite(max_omitted_ub)) or (not math.isfinite(kth_score)) or (max_omitted_ub >= kth_score):
+                query_cache.sbox_certificate_fallbacks += 1
+                used_sbox_path = False
+                top_ids, top_vals = self._score_per_token_topk(
+                    q_idx=q_idx,
+                    q_weights=q_weights,
+                    idx_stream=reader.stream_index_keys(
+                        dense_li, chunk_blocks=self.config.idx_stream_chunk_blocks, device=q_idx.device
+                    ),
+                    k_top=k_select,
+                    invalid_blk_mask=query_cache.invalid_blk_mask,
+                )
+
+        if used_sbox_path:
+            query_cache.sbox_pruned_refreshes += 1
+            query_cache.sbox_blocks_scanned += sum(cnt for _si, _gs, cnt in cand_spans)
         if use_adaptive and top_vals.numel() > 0:
             finite_mask = torch.isfinite(top_vals[0]) & (top_ids[0] >= 0) & (top_ids[0] < total_blocks)
             live_vals = top_vals[0][finite_mask].float()
@@ -2513,6 +2574,61 @@ class Qwen4HKVCudaEngine:
             )
             out_parts.append(part)
         return torch.cat(out_parts, dim=2)
+
+    @staticmethod
+    def _accumulate_sparse_masked_gqa_k_tile(
+        q: torch.Tensor,
+        k_tile: torch.Tensor,
+        v_tile: torch.Tensor,
+        mask_builder: Callable[[int, int], torch.Tensor],
+        scaling: float,
+        m_cur: torch.Tensor,
+        l_cur: torch.Tensor,
+        acc: torch.Tensor,
+        q_sub_chunk: int = 256,
+    ) -> None:
+        """Exact FlashAttention-2 online-softmax accumulation over one disjoint K/V tile.
+
+        Every unique cold block is gathered strictly ONCE across disjoint <= 2,048-block
+        K-tiles (eliminating Q-row tiling's 100x+ NVMe re-read amplification) while
+        producing mathematically identical results to uncapped single-pass attention at
+        strict O(1) KV VRAM. Uses native `q.dtype` Tensor-Core GEMMs for QK/PV (matching
+        `F.scaled_dot_product_attention`) with FP32 online-softmax state and zero inner-loop
+        CPU-GPU `.item()` syncs.
+        """
+        t_k = int(k_tile.shape[2])
+        if t_k <= 0:
+            return
+        bsz, n_heads, seq_len, head_dim = q.shape
+        n_kv = int(k_tile.shape[1])
+        n_rep = n_heads // n_kv
+        q_dtype = q.dtype
+        k_t = k_tile.to(dtype=q_dtype).view(bsz, n_kv, 1, t_k, head_dim).transpose(-2, -1)
+        v_t = v_tile.to(dtype=q_dtype).view(bsz, n_kv, 1, t_k, head_dim)
+
+        for q0 in range(0, seq_len, q_sub_chunk):
+            q1 = min(seq_len, q0 + q_sub_chunk)
+            sq = q1 - q0
+            mask = mask_builder(q0, q1)  # [sq, T_k] bool (no host sync!)
+            q_sl = q[:, :, q0:q1, :].view(bsz, n_kv, n_rep, sq, head_dim)
+            scores = (torch.matmul(q_sl, k_t).float() * scaling).view(bsz, n_heads, sq, t_k)
+            scores.masked_fill_(~mask.view(1, 1, sq, t_k), -float("inf"))
+
+            tile_m = scores.amax(dim=-1, keepdim=True)  # [1, H, sq, 1]
+            has_any = torch.isfinite(tile_m)
+            m_prev = m_cur[:, :, q0:q1, :]
+            prev_valid = torch.isfinite(m_prev)
+            m_new = torch.maximum(m_prev, tile_m)
+
+            alpha = torch.where(prev_valid, torch.exp(m_prev - m_new), torch.zeros_like(m_new))
+            p = torch.where(has_any, torch.exp(scores - m_new), torch.zeros_like(scores))
+            pv = torch.matmul(
+                p.to(dtype=q_dtype).view(bsz, n_kv, n_rep, sq, t_k), v_t
+            ).float().view(bsz, n_heads, sq, head_dim)
+
+            l_cur[:, :, q0:q1, :] = l_cur[:, :, q0:q1, :] * alpha + p.sum(dim=-1, keepdim=True)
+            acc[:, :, q0:q1, :] = acc[:, :, q0:q1, :] * alpha + pv
+            m_cur[:, :, q0:q1, :] = m_new
 
     def _full_attn_forward(
         self,
@@ -2664,73 +2780,173 @@ class Qwen4HKVCudaEngine:
                     per_tok_max_valid_block=complete_groups,
                 )
 
-                # Gather unique cold blocks (< prev_local_blks), bounded at <= 2,048 blocks for O(1) VRAM!
+                # Exact Disjoint K-Block Online-Softmax Tiling over cold blocks (< prev_local_blks):
+                # - Fast path (<= 2,048 unique cold blocks): single-pass SDPA (0% overhead).
+                # - Multi-tile path (> 2,048 unique cold blocks): splits the unique cold union U into
+                #   disjoint <= 2,048-block K-tiles so EVERY cold block is read strictly ONCE (no
+                #   Q-row re-read amplification), preserving 100% of winners at strict O(1) VRAM!
                 valid_cold = torch.isfinite(top_vals) & (top_ids >= 0) & (top_ids < prev_local_blks)
                 cold_flat = top_ids[valid_cold]
-                if cold_flat.numel() > 0:
-                    uniq_c, counts_c = torch.unique(cold_flat, return_counts=True)
-                    max_cold_blks = 2048
-                    if int(uniq_c.numel()) > max_cold_blks:
-                        top_c_pos = torch.topk(counts_c, k=max_cold_blks, largest=True).indices
-                        uniq_c = torch.sort(uniq_c[top_c_pos]).values
-                    cold_ids = [int(b) for b in uniq_c.tolist()]
-                    ck_i8, cv_i8, cks, cvs = writer.gather_committed_blocks(
-                        dense_li, cold_ids, device=q.device
-                    )
-                    k_cold, v_cold = dequant_kv_blocks_triton(ck_i8, cv_i8, cks, cvs, out_dtype=q.dtype)
-                    k_all = torch.cat([k_cold, k], dim=2)
-                    v_all = torch.cat([v_cold, v], dim=2)
-                else:
-                    cold_ids = []
-                    k_all, v_all = k, v
-
-                n_cold = len(cold_ids)
-                total_k_toks = int(k_all.shape[2])
-                # Map global block ID -> local block slot in `k_all` (-1 if dropped)
-                blk_to_slot = torch.full((total_blks,), -1, dtype=torch.long, device=q.device)
-                if n_cold > 0:
-                    blk_to_slot[torch.tensor(cold_ids, dtype=torch.long, device=q.device)] = torch.arange(
-                        n_cold, dtype=torch.long, device=q.device
-                    )
-                blk_to_slot[prev_local_blks:total_blks] = torch.arange(
-                    n_cold, n_cold + n_chunk_blks, dtype=torch.long, device=q.device
+                max_cold_blks = max(int(cfg.indexer_topk_blocks), 2048)
+                all_cold_ids: List[int] = (
+                    [int(b) for b in torch.unique(cold_flat).tolist()] if cold_flat.numel() > 0 else []
                 )
 
                 top_valid = torch.isfinite(top_vals) & (top_ids >= 0) & (top_ids < total_blks)
                 safe_ids = top_ids.clamp(min=0, max=max(0, total_blks - 1))
-                mapped_slots = blk_to_slot[safe_ids].masked_fill(~top_valid, -1)  # [S, K]
                 tok_offsets = torch.arange(r, dtype=torch.long, device=q.device)
 
-                def _build_pf_mask(q0: int, q1: int) -> torch.Tensor:
-                    sq = q1 - q0
-                    mask = torch.zeros((sq, total_k_toks), dtype=torch.bool, device=q.device)
-                    sl = mapped_slots[q0:q1]  # [sq, K]
-                    sl_valid = sl >= 0
-                    if sl_valid.any():
-                        exp_toks = (sl.clamp(min=0).unsqueeze(-1) * r + tok_offsets).reshape(sq, -1)
-                        exp_val = sl_valid.unsqueeze(-1).expand(-1, -1, r).reshape(sq, -1)
-                        rows = torch.arange(sq, device=q.device).unsqueeze(1).expand_as(exp_toks)
-                        mask[rows[exp_val], exp_toks[exp_val]] = True
-                    # Always enable unfinished tail tokens of the current block (`complete_groups*r .. p`)!
-                    local_t = torch.arange(q0, q1, dtype=torch.long, device=q.device)
-                    blk_start_t = ((local_t + 1) // r) * r  # if (local_t+1)%r==0, tail is empty
-                    for off in range(r - 1):
-                        cand_t = blk_start_t + off
-                        in_tail = cand_t <= local_t
-                        if in_tail.any():
-                            r_idx = torch.nonzero(in_tail, as_tuple=False).reshape(-1)
-                            mask[r_idx, n_cold * r + cand_t[r_idx]] = True
-                    return mask
+                if len(all_cold_ids) <= max_cold_blks:
+                    # Single-tile fast path (identical to uncapped single-pass FlashAttention SDPA)
+                    if all_cold_ids:
+                        ck_i8, cv_i8, cks, cvs = writer.gather_committed_blocks(
+                            dense_li, all_cold_ids, device=q.device
+                        )
+                        k_cold, v_cold = dequant_kv_blocks_triton(ck_i8, cv_i8, cks, cvs, out_dtype=q.dtype)
+                        k_all = torch.cat([k_cold, k], dim=2)
+                        v_all = torch.cat([v_cold, v], dim=2)
+                    else:
+                        k_all, v_all = k, v
 
-                attn_out = self._run_sparse_masked_gqa_sdpa(
-                    q=q, k=k_all, v=v_all, mask_builder=_build_pf_mask, scaling=scaling, q_sub_chunk=256
-                )
+                    n_cold = len(all_cold_ids)
+                    total_k_toks = int(k_all.shape[2])
+                    blk_to_slot = torch.full((total_blks,), -1, dtype=torch.long, device=q.device)
+                    if n_cold > 0:
+                        blk_to_slot[torch.tensor(all_cold_ids, dtype=torch.long, device=q.device)] = torch.arange(
+                            n_cold, dtype=torch.long, device=q.device
+                        )
+                    blk_to_slot[prev_local_blks:total_blks] = torch.arange(
+                        n_cold, n_cold + n_chunk_blks, dtype=torch.long, device=q.device
+                    )
+                    mapped_slots = blk_to_slot[safe_ids].masked_fill(~top_valid, -1)
+
+                    def _build_pf_mask(q0: int, q1: int) -> torch.Tensor:
+                        sq = q1 - q0
+                        mask = torch.zeros((sq, total_k_toks), dtype=torch.bool, device=q.device)
+                        sl = mapped_slots[q0:q1]
+                        sl_valid = sl >= 0
+                        if sl_valid.any():
+                            exp_toks = (sl.clamp(min=0).unsqueeze(-1) * r + tok_offsets).reshape(sq, -1)
+                            exp_val = sl_valid.unsqueeze(-1).expand(-1, -1, r).reshape(sq, -1)
+                            rows = torch.arange(sq, device=q.device).unsqueeze(1).expand_as(exp_toks)
+                            mask[rows[exp_val], exp_toks[exp_val]] = True
+                        local_t = torch.arange(q0, q1, dtype=torch.long, device=q.device)
+                        blk_start_t = ((local_t + 1) // r) * r
+                        for off in range(r - 1):
+                            cand_t = blk_start_t + off
+                            in_tail = cand_t <= local_t
+                            if in_tail.any():
+                                r_idx = torch.nonzero(in_tail, as_tuple=False).reshape(-1)
+                                mask[r_idx, n_cold * r + cand_t[r_idx]] = True
+                        return mask
+
+                    attn_out = self._run_sparse_masked_gqa_sdpa(
+                        q=q, k=k_all, v=v_all, mask_builder=_build_pf_mask, scaling=scaling, q_sub_chunk=256
+                    )
+                    del k_all, v_all
+                else:
+                    # Multi-tile Disjoint K-Block Online-Softmax path: ceil(|U| / 2048) gathers total!
+                    m_cur = torch.full((bsz, num_heads, seq_len, 1), -float("inf"), dtype=torch.float32, device=q.device)
+                    l_cur = torch.zeros((bsz, num_heads, seq_len, 1), dtype=torch.float32, device=q.device)
+                    acc = torch.zeros((bsz, num_heads, seq_len, head_dim), dtype=torch.float32, device=q.device)
+
+                    for c0 in range(0, len(all_cold_ids), max_cold_blks):
+                        tile_cold_ids = all_cold_ids[c0 : c0 + max_cold_blks]
+                        n_tile = len(tile_cold_ids)
+                        ck_i8, cv_i8, cks, cvs = writer.gather_committed_blocks(
+                            dense_li, tile_cold_ids, device=q.device
+                        )
+                        k_tile, v_tile = dequant_kv_blocks_triton(ck_i8, cv_i8, cks, cvs, out_dtype=q.dtype)
+                        tile_k_toks = n_tile * r
+                        blk_to_slot = torch.full((total_blks,), -1, dtype=torch.long, device=q.device)
+                        blk_to_slot[torch.tensor(tile_cold_ids, dtype=torch.long, device=q.device)] = torch.arange(
+                            n_tile, dtype=torch.long, device=q.device
+                        )
+                        tile_slots = blk_to_slot[safe_ids].masked_fill(~top_valid, -1)
+
+                        def _build_cold_k_mask(
+                            q0: int,
+                            q1: int,
+                            *,
+                            _tk: int = tile_k_toks,
+                            _ts: torch.Tensor = tile_slots,
+                        ) -> torch.Tensor:
+                            sq = q1 - q0
+                            mask = torch.zeros((sq, _tk), dtype=torch.bool, device=q.device)
+                            sl = _ts[q0:q1]
+                            sl_valid = sl >= 0
+                            if sl_valid.any():
+                                exp_toks = (sl.clamp(min=0).unsqueeze(-1) * r + tok_offsets).reshape(sq, -1)
+                                exp_val = sl_valid.unsqueeze(-1).expand(-1, -1, r).reshape(sq, -1)
+                                rows = torch.arange(sq, device=q.device).unsqueeze(1).expand_as(exp_toks)
+                                mask[rows[exp_val], exp_toks[exp_val]] = True
+                            return mask
+
+                        self._accumulate_sparse_masked_gqa_k_tile(
+                            q=q,
+                            k_tile=k_tile,
+                            v_tile=v_tile,
+                            mask_builder=_build_cold_k_mask,
+                            scaling=scaling,
+                            m_cur=m_cur,
+                            l_cur=l_cur,
+                            acc=acc,
+                            q_sub_chunk=256,
+                        )
+                        del ck_i8, cv_i8, cks, cvs, k_tile, v_tile
+
+                    # Final local chunk K/V tile (selected local blocks + unfinished block tail tokens)
+                    local_k_toks = int(k.shape[2])
+                    blk_to_local = torch.full((total_blks,), -1, dtype=torch.long, device=q.device)
+                    blk_to_local[prev_local_blks:total_blks] = torch.arange(
+                        n_chunk_blks, dtype=torch.long, device=q.device
+                    )
+                    local_slots = blk_to_local[safe_ids].masked_fill(~top_valid, -1)
+
+                    def _build_local_k_mask(q0: int, q1: int) -> torch.Tensor:
+                        sq = q1 - q0
+                        mask = torch.zeros((sq, local_k_toks), dtype=torch.bool, device=q.device)
+                        sl = local_slots[q0:q1]
+                        sl_valid = sl >= 0
+                        if sl_valid.any():
+                            exp_toks = (sl.clamp(min=0).unsqueeze(-1) * r + tok_offsets).reshape(sq, -1)
+                            exp_val = sl_valid.unsqueeze(-1).expand(-1, -1, r).reshape(sq, -1)
+                            rows = torch.arange(sq, device=q.device).unsqueeze(1).expand_as(exp_toks)
+                            mask[rows[exp_val], exp_toks[exp_val]] = True
+                        local_t = torch.arange(q0, q1, dtype=torch.long, device=q.device)
+                        blk_start_t = ((local_t + 1) // r) * r
+                        for off in range(r - 1):
+                            cand_t = blk_start_t + off
+                            in_tail = cand_t <= local_t
+                            if in_tail.any():
+                                r_idx = torch.nonzero(in_tail, as_tuple=False).reshape(-1)
+                                mask[r_idx, cand_t[r_idx]] = True
+                        return mask
+
+                    self._accumulate_sparse_masked_gqa_k_tile(
+                        q=q,
+                        k_tile=k,
+                        v_tile=v,
+                        mask_builder=_build_local_k_mask,
+                        scaling=scaling,
+                        m_cur=m_cur,
+                        l_cur=l_cur,
+                        acc=acc,
+                        q_sub_chunk=256,
+                    )
+                    attn_out = torch.where(l_cur > 0.0, acc / l_cur.clamp_min(1e-30), torch.zeros_like(acc)).to(
+                        dtype=q.dtype
+                    )
             else:
                 # Chunk 0 (<= token_budget), ToyQwen4HybridLM, or tiny `update_diff()` delta chunks:
                 # Local causal attention over bounded rolling window + current chunk (strictly O(1) VRAM!).
                 prev_k = ctx.prefill_rolling_k[dense_li]
                 prev_v = ctx.prefill_rolling_v[dense_li]
                 if prev_k is not None and prev_v is not None and prev_k.shape[2] > 0:
+                    if prev_k.dtype != k.dtype or prev_k.device != k.device:
+                        prev_k = prev_k.to(device=k.device, dtype=k.dtype)
+                    if prev_v.dtype != v.dtype or prev_v.device != v.device:
+                        prev_v = prev_v.to(device=v.device, dtype=v.dtype)
                     k_attn = torch.cat([prev_k, k], dim=2)
                     v_attn = torch.cat([prev_v, v], dim=2)
                     past_len = int(prev_k.shape[2])
@@ -2848,42 +3064,38 @@ class Qwen4HKVCudaEngine:
                     b for b in set(int(x) for x in top_ids[-1][last_valid].tolist()) if b not in tombstoned
                 )
 
-                # Union of selected repo blocks across all S query tokens (bounded at <= 2,048 for O(1) VRAM,
-                # ALWAYS preserving 100% of token -1's exact blocks and 0% tombstoned blocks!).
+                # Exact Disjoint K-Block Online-Softmax Tiling over selected live repo blocks:
+                # - Fast path (<= 2,048 unique live blocks): single-pass SDPA (0% overhead).
+                # - Multi-tile path (> 2,048 unique live blocks): fetches every unique NVMe block
+                #   strictly ONCE across disjoint <= 2,048-block K-tiles (Tile 0 = token -1's
+                #   NVMe blocks for zero-extra-I/O decode priming!), preserving 100% of winners
+                #   at strict O(1) VRAM!
                 all_repo_valid = torch.isfinite(top_vals) & (top_ids >= 0) & (top_ids < total_repo_blks)
                 all_repo_flat = top_ids[all_repo_valid]
+                max_union = max(int(cfg.indexer_topk_blocks), 2048)
                 if all_repo_flat.numel() > 0:
-                    uniq_r, cnts_r = torch.unique(all_repo_flat, return_counts=True)
-                    max_union = max(int(cfg.indexer_topk_blocks), 2048)
-                    if int(uniq_r.numel()) > max_union:
-                        must_set = set(last_repo_blks)
-                        order = torch.argsort(cnts_r, descending=True).tolist()
-                        picked = list(last_repo_blks)
-                        for oi in order:
-                            b = int(uniq_r[oi].item())
-                            if b not in must_set and b not in tombstoned:
-                                must_set.add(b)
-                                picked.append(b)
-                                if len(picked) >= max_union:
-                                    break
-                        union_repo_blks = sorted(picked)
-                    else:
-                        union_repo_blks = sorted(
-                            b for b in set(int(x) for x in uniq_r.tolist()) if b not in tombstoned
-                        )
+                    uniq_r = torch.unique(all_repo_flat)
+                    all_live_union = sorted(
+                        b for b in set(int(x) for x in uniq_r.tolist()) if b not in tombstoned
+                    )
                 else:
-                    union_repo_blks = []
+                    all_live_union = []
 
-                qc.last_selected_blocks[dense_li] = union_repo_blks
+                qc.last_selected_blocks[dense_li] = all_live_union
 
-                # Partition union into GPU-resident hits (0 NVMe reads!) vs NVMe fetches.
+                total_scored_blks = total_repo_blks + (n_q_blks if extra_q is not None else 0)
+                top_valid_all = torch.isfinite(top_vals) & (top_ids >= 0) & (top_ids < total_scored_blks)
+                safe_ids = top_ids.clamp(min=0, max=max(0, total_scored_blks - 1))
+                tok_offsets = torch.arange(r, dtype=torch.long, device=q.device)
+
+                # Partition all_live_union into GPU-resident hits (0 NVMe reads!) vs NVMe fetches.
                 hot_hit_blks: List[int] = []
                 hot_hit_slots: List[int] = []
                 tail_hit_blks: List[int] = []
                 tail_hit_slots: List[int] = []
                 nvme_fetch_ids: List[int] = []
 
-                for b in union_repo_blks:
+                for b in all_live_union:
                     if b in qc.hot_pinned_pos:
                         hot_hit_blks.append(b)
                         hot_hit_slots.append(qc.hot_pinned_pos[b])
@@ -2893,110 +3105,266 @@ class Qwen4HKVCudaEngine:
                     else:
                         nvme_fetch_ids.append(b)
 
-                nvme_k: Optional[torch.Tensor] = None
-                nvme_v: Optional[torch.Tensor] = None
-                if nvme_fetch_ids:
-                    k_i8, v_i8, k_scales, v_scales = qc.reader.gather_blocks(
-                        dense_li,
-                        nvme_fetch_ids,
-                        device=q.device,
-                        h2d_stream=qc.h2d_stream,
+                final_nvme_fetch_ids: List[int] = []
+                final_nvme_k: Optional[torch.Tensor] = None
+                final_nvme_v: Optional[torch.Tensor] = None
+
+                if len(nvme_fetch_ids) <= max_union:
+                    # Single-tile fast path (identical to uncapped single-pass SDPA)
+                    nvme_k: Optional[torch.Tensor] = None
+                    nvme_v: Optional[torch.Tensor] = None
+                    if nvme_fetch_ids:
+                        k_i8, v_i8, k_scales, v_scales = qc.reader.gather_blocks(
+                            dense_li,
+                            nvme_fetch_ids,
+                            device=q.device,
+                            h2d_stream=qc.h2d_stream,
+                        )
+                        _sync_h2d_and_record(qc.h2d_stream, q.device, k_i8, v_i8, k_scales, v_scales)
+                        nvme_k, nvme_v = dequant_kv_blocks_triton(
+                            k_i8, v_i8, k_scales, v_scales, out_dtype=q.dtype
+                        )
+
+                    k_parts: List[torch.Tensor] = []
+                    v_parts: List[torch.Tensor] = []
+                    ordered_repo_blks: List[int] = []
+                    if hot_hit_slots:
+                        hk = self._gather_resident_slots(qc.hot_pinned_k[dense_li], hot_hit_slots, r, q.dtype)
+                        hv = self._gather_resident_slots(qc.hot_pinned_v[dense_li], hot_hit_slots, r, q.dtype)
+                        if hk is not None and hv is not None:
+                            k_parts.append(hk)
+                            v_parts.append(hv)
+                            ordered_repo_blks.extend(hot_hit_blks)
+                    if tail_hit_slots:
+                        tk = self._gather_resident_slots(qc.rolling_tail_k[dense_li], tail_hit_slots, r, q.dtype)
+                        tv = self._gather_resident_slots(qc.rolling_tail_v[dense_li], tail_hit_slots, r, q.dtype)
+                        if tk is not None and tv is not None:
+                            k_parts.append(tk)
+                            v_parts.append(tv)
+                            ordered_repo_blks.extend(tail_hit_blks)
+                    if nvme_k is not None and nvme_v is not None:
+                        k_parts.append(nvme_k)
+                        v_parts.append(nvme_v)
+                        ordered_repo_blks.extend(nvme_fetch_ids)
+
+                    repo_past_toks = len(ordered_repo_blks) * r
+                    k_parts.append(delta_k)
+                    v_parts.append(delta_v)
+                    k_all = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=2)
+                    v_all = v_parts[0] if len(v_parts) == 1 else torch.cat(v_parts, dim=2)
+                    total_k_toks = int(k_all.shape[2])
+
+                    blk_to_tok_start = torch.full((max(1, total_scored_blks),), -1, dtype=torch.long, device=q.device)
+                    if ordered_repo_blks:
+                        blk_to_tok_start[
+                            torch.tensor(ordered_repo_blks, dtype=torch.long, device=q.device)
+                        ] = torch.arange(len(ordered_repo_blks), dtype=torch.long, device=q.device) * r
+                    if extra_q is not None and n_q_blks > 0:
+                        blk_to_tok_start[total_repo_blks : total_repo_blks + n_q_blks] = (
+                            repo_past_toks
+                            + prev_delta_len
+                            + torch.arange(n_q_blks, dtype=torch.long, device=q.device) * r
+                        )
+                    mapped_tok_starts = blk_to_tok_start[safe_ids].masked_fill(~top_valid_all, -1)
+
+                    def _build_qp_mask(q0: int, q1: int) -> torch.Tensor:
+                        sq = q1 - q0
+                        mask = torch.zeros((sq, total_k_toks), dtype=torch.bool, device=q.device)
+                        sl = mapped_tok_starts[q0:q1]
+                        sl_valid = sl >= 0
+                        if sl_valid.any():
+                            exp_toks = (sl.clamp(min=0).unsqueeze(-1) + tok_offsets).reshape(sq, -1)
+                            exp_val = sl_valid.unsqueeze(-1).expand(-1, -1, r).reshape(sq, -1)
+                            rows = torch.arange(sq, device=q.device).unsqueeze(1).expand_as(exp_toks)
+                            mask[rows[exp_val], exp_toks[exp_val]] = True
+                        if prev_delta_len > 0:
+                            mask[:, repo_past_toks : repo_past_toks + prev_delta_len] = True
+                        if extra_q is not None:
+                            local_t = torch.arange(q0, q1, dtype=torch.long, device=q.device)
+                            blk_start_t = ((local_t + 1) // r) * r
+                            for off in range(r - 1):
+                                cand_t = blk_start_t + off
+                                in_tail = cand_t <= local_t
+                                if in_tail.any():
+                                    r_idx = torch.nonzero(in_tail, as_tuple=False).reshape(-1)
+                                    mask[r_idx, repo_past_toks + prev_delta_len + cand_t[r_idx]] = True
+                            self_rows = torch.arange(sq, device=q.device)
+                            mask[self_rows, repo_past_toks + prev_delta_len + local_t] = True
+                        else:
+                            q_pos = torch.arange(q0, q1, dtype=torch.long, device=q.device).unsqueeze(1)
+                            k_pos = torch.arange(seq_len, dtype=torch.long, device=q.device).unsqueeze(0)
+                            mask[:, repo_past_toks + prev_delta_len :] = k_pos <= q_pos
+                        return mask
+
+                    attn_out = self._run_sparse_masked_gqa_sdpa(
+                        q=q, k=k_all, v=v_all, mask_builder=_build_qp_mask, scaling=scaling, q_sub_chunk=128
                     )
-                    _sync_h2d_and_record(qc.h2d_stream, q.device, k_i8, v_i8, k_scales, v_scales)
-                    nvme_k, nvme_v = dequant_kv_blocks_triton(
-                        k_i8, v_i8, k_scales, v_scales, out_dtype=q.dtype
+                    final_nvme_fetch_ids = nvme_fetch_ids
+                    final_nvme_k = nvme_k
+                    final_nvme_v = nvme_v
+                    del k_all, v_all
+                else:
+                    # Multi-tile Disjoint K-Block Online-Softmax path: every NVMe block read ONCE!
+                    m_cur = torch.full((bsz, num_heads, seq_len, 1), -float("inf"), dtype=torch.float32, device=q.device)
+                    l_cur = torch.zeros((bsz, num_heads, seq_len, 1), dtype=torch.float32, device=q.device)
+                    acc = torch.zeros((bsz, num_heads, seq_len, head_dim), dtype=torch.float32, device=q.device)
+
+                    # Tile 0: token -1's exact NVMe blocks (primed directly into qc.dec_k/dec_v!)
+                    last_nvme_set = {
+                        b for b in last_repo_blks if b not in qc.hot_pinned_pos and b not in qc.rolling_tail_pos
+                    }
+                    tile0_ids = sorted(b for b in nvme_fetch_ids if b in last_nvme_set)
+                    rest_ids = [b for b in nvme_fetch_ids if b not in last_nvme_set]
+                    nvme_k_tiles: List[List[int]] = []
+                    if tile0_ids:
+                        nvme_k_tiles.append(tile0_ids)
+                    for c0 in range(0, len(rest_ids), max_union):
+                        nvme_k_tiles.append(rest_ids[c0 : c0 + max_union])
+
+                    for t_idx, tile_ids in enumerate(nvme_k_tiles):
+                        k_i8, v_i8, k_scales, v_scales = qc.reader.gather_blocks(
+                            dense_li,
+                            tile_ids,
+                            device=q.device,
+                            h2d_stream=qc.h2d_stream,
+                        )
+                        _sync_h2d_and_record(qc.h2d_stream, q.device, k_i8, v_i8, k_scales, v_scales)
+                        nvme_tk, nvme_tv = dequant_kv_blocks_triton(
+                            k_i8, v_i8, k_scales, v_scales, out_dtype=q.dtype
+                        )
+                        tk_toks = len(tile_ids) * r
+                        blk_to_ts = torch.full((max(1, total_scored_blks),), -1, dtype=torch.long, device=q.device)
+                        blk_to_ts[torch.tensor(tile_ids, dtype=torch.long, device=q.device)] = (
+                            torch.arange(len(tile_ids), dtype=torch.long, device=q.device) * r
+                        )
+                        tile_starts = blk_to_ts[safe_ids].masked_fill(~top_valid_all, -1)
+
+                        def _build_qp_nvme_k_mask(
+                            q0: int,
+                            q1: int,
+                            *,
+                            _tk: int = tk_toks,
+                            _ts: torch.Tensor = tile_starts,
+                        ) -> torch.Tensor:
+                            sq = q1 - q0
+                            mask = torch.zeros((sq, _tk), dtype=torch.bool, device=q.device)
+                            sl = _ts[q0:q1]
+                            sl_valid = sl >= 0
+                            if sl_valid.any():
+                                exp_toks = (sl.clamp(min=0).unsqueeze(-1) + tok_offsets).reshape(sq, -1)
+                                exp_val = sl_valid.unsqueeze(-1).expand(-1, -1, r).reshape(sq, -1)
+                                rows = torch.arange(sq, device=q.device).unsqueeze(1).expand_as(exp_toks)
+                                mask[rows[exp_val], exp_toks[exp_val]] = True
+                            return mask
+
+                        self._accumulate_sparse_masked_gqa_k_tile(
+                            q=q,
+                            k_tile=nvme_tk,
+                            v_tile=nvme_tv,
+                            mask_builder=_build_qp_nvme_k_mask,
+                            scaling=scaling,
+                            m_cur=m_cur,
+                            l_cur=l_cur,
+                            acc=acc,
+                            q_sub_chunk=256,
+                        )
+                        if t_idx == 0 and tile0_ids:
+                            final_nvme_fetch_ids = tile0_ids
+                            final_nvme_k = nvme_tk
+                            final_nvme_v = nvme_tv
+                        else:
+                            del nvme_tk, nvme_tv
+                        del k_i8, v_i8, k_scales, v_scales
+
+                    # Final resident + query delta tile: [hot_hits | tail_hits | delta]
+                    k_parts = []
+                    v_parts = []
+                    res_repo_blks: List[int] = []
+                    if hot_hit_slots:
+                        hk = self._gather_resident_slots(qc.hot_pinned_k[dense_li], hot_hit_slots, r, q.dtype)
+                        hv = self._gather_resident_slots(qc.hot_pinned_v[dense_li], hot_hit_slots, r, q.dtype)
+                        if hk is not None and hv is not None:
+                            k_parts.append(hk)
+                            v_parts.append(hv)
+                            res_repo_blks.extend(hot_hit_blks)
+                    if tail_hit_slots:
+                        tk = self._gather_resident_slots(qc.rolling_tail_k[dense_li], tail_hit_slots, r, q.dtype)
+                        tv = self._gather_resident_slots(qc.rolling_tail_v[dense_li], tail_hit_slots, r, q.dtype)
+                        if tk is not None and tv is not None:
+                            k_parts.append(tk)
+                            v_parts.append(tv)
+                            res_repo_blks.extend(tail_hit_blks)
+                    res_past_toks = len(res_repo_blks) * r
+                    k_parts.append(delta_k)
+                    v_parts.append(delta_v)
+                    k_res = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=2)
+                    v_res = v_parts[0] if len(v_parts) == 1 else torch.cat(v_parts, dim=2)
+                    res_total_toks = int(k_res.shape[2])
+
+                    blk_to_res = torch.full((max(1, total_scored_blks),), -1, dtype=torch.long, device=q.device)
+                    if res_repo_blks:
+                        blk_to_res[torch.tensor(res_repo_blks, dtype=torch.long, device=q.device)] = (
+                            torch.arange(len(res_repo_blks), dtype=torch.long, device=q.device) * r
+                        )
+                    if extra_q is not None and n_q_blks > 0:
+                        blk_to_res[total_repo_blks : total_repo_blks + n_q_blks] = (
+                            res_past_toks
+                            + prev_delta_len
+                            + torch.arange(n_q_blks, dtype=torch.long, device=q.device) * r
+                        )
+                    res_starts = blk_to_res[safe_ids].masked_fill(~top_valid_all, -1)
+
+                    def _build_qp_res_mask(q0: int, q1: int) -> torch.Tensor:
+                        sq = q1 - q0
+                        mask = torch.zeros((sq, res_total_toks), dtype=torch.bool, device=q.device)
+                        sl = res_starts[q0:q1]
+                        sl_valid = sl >= 0
+                        if sl_valid.any():
+                            exp_toks = (sl.clamp(min=0).unsqueeze(-1) + tok_offsets).reshape(sq, -1)
+                            exp_val = sl_valid.unsqueeze(-1).expand(-1, -1, r).reshape(sq, -1)
+                            rows = torch.arange(sq, device=q.device).unsqueeze(1).expand_as(exp_toks)
+                            mask[rows[exp_val], exp_toks[exp_val]] = True
+                        if prev_delta_len > 0:
+                            mask[:, res_past_toks : res_past_toks + prev_delta_len] = True
+                        if extra_q is not None:
+                            local_t = torch.arange(q0, q1, dtype=torch.long, device=q.device)
+                            blk_start_t = ((local_t + 1) // r) * r
+                            for off in range(r - 1):
+                                cand_t = blk_start_t + off
+                                in_tail = cand_t <= local_t
+                                if in_tail.any():
+                                    r_idx = torch.nonzero(in_tail, as_tuple=False).reshape(-1)
+                                    mask[r_idx, res_past_toks + prev_delta_len + cand_t[r_idx]] = True
+                            self_rows = torch.arange(sq, device=q.device)
+                            mask[self_rows, res_past_toks + prev_delta_len + local_t] = True
+                        else:
+                            q_pos = torch.arange(q0, q1, dtype=torch.long, device=q.device).unsqueeze(1)
+                            k_pos = torch.arange(seq_len, dtype=torch.long, device=q.device).unsqueeze(0)
+                            mask[:, res_past_toks + prev_delta_len :] = k_pos <= q_pos
+                        return mask
+
+                    self._accumulate_sparse_masked_gqa_k_tile(
+                        q=q,
+                        k_tile=k_res,
+                        v_tile=v_res,
+                        mask_builder=_build_qp_res_mask,
+                        scaling=scaling,
+                        m_cur=m_cur,
+                        l_cur=l_cur,
+                        acc=acc,
+                        q_sub_chunk=256,
                     )
-
-                # Assemble compact context [hot_hits | tail_hits | nvme_fetched | delta]
-                k_parts: List[torch.Tensor] = []
-                v_parts: List[torch.Tensor] = []
-                ordered_repo_blks: List[int] = []
-                if hot_hit_slots:
-                    hk = self._gather_resident_slots(qc.hot_pinned_k[dense_li], hot_hit_slots, r, q.dtype)
-                    hv = self._gather_resident_slots(qc.hot_pinned_v[dense_li], hot_hit_slots, r, q.dtype)
-                    if hk is not None and hv is not None:
-                        k_parts.append(hk)
-                        v_parts.append(hv)
-                        ordered_repo_blks.extend(hot_hit_blks)
-                if tail_hit_slots:
-                    tk = self._gather_resident_slots(qc.rolling_tail_k[dense_li], tail_hit_slots, r, q.dtype)
-                    tv = self._gather_resident_slots(qc.rolling_tail_v[dense_li], tail_hit_slots, r, q.dtype)
-                    if tk is not None and tv is not None:
-                        k_parts.append(tk)
-                        v_parts.append(tv)
-                        ordered_repo_blks.extend(tail_hit_blks)
-                if nvme_k is not None and nvme_v is not None:
-                    k_parts.append(nvme_k)
-                    v_parts.append(nvme_v)
-                    ordered_repo_blks.extend(nvme_fetch_ids)
-
-                repo_past_toks = len(ordered_repo_blks) * r
-                k_parts.append(delta_k)
-                v_parts.append(delta_v)
-                k_all = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=2)
-                v_all = v_parts[0] if len(v_parts) == 1 else torch.cat(v_parts, dim=2)
-                total_k_toks = int(k_all.shape[2])
-
-                # Exact per-token sparse mask eliminating cross-token & resident softmax dilution!
-                total_scored_blks = total_repo_blks + (n_q_blks if extra_q is not None else 0)
-                blk_to_tok_start = torch.full((max(1, total_scored_blks),), -1, dtype=torch.long, device=q.device)
-                if ordered_repo_blks:
-                    blk_to_tok_start[
-                        torch.tensor(ordered_repo_blks, dtype=torch.long, device=q.device)
-                    ] = torch.arange(len(ordered_repo_blks), dtype=torch.long, device=q.device) * r
-                if extra_q is not None and n_q_blks > 0:
-                    blk_to_tok_start[total_repo_blks : total_repo_blks + n_q_blks] = (
-                        repo_past_toks + prev_delta_len + torch.arange(n_q_blks, dtype=torch.long, device=q.device) * r
+                    del k_res, v_res
+                    attn_out = torch.where(l_cur > 0.0, acc / l_cur.clamp_min(1e-30), torch.zeros_like(acc)).to(
+                        dtype=q.dtype
                     )
-
-                top_valid_all = torch.isfinite(top_vals) & (top_ids >= 0) & (top_ids < total_scored_blks)
-                safe_ids = top_ids.clamp(min=0, max=max(0, total_scored_blks - 1))
-                mapped_tok_starts = blk_to_tok_start[safe_ids].masked_fill(~top_valid_all, -1)  # [S, K]
-                tok_offsets = torch.arange(r, dtype=torch.long, device=q.device)
-
-                def _build_qp_mask(q0: int, q1: int) -> torch.Tensor:
-                    sq = q1 - q0
-                    mask = torch.zeros((sq, total_k_toks), dtype=torch.bool, device=q.device)
-                    sl = mapped_tok_starts[q0:q1]
-                    sl_valid = sl >= 0
-                    if sl_valid.any():
-                        exp_toks = (sl.clamp(min=0).unsqueeze(-1) + tok_offsets).reshape(sq, -1)
-                        exp_val = sl_valid.unsqueeze(-1).expand(-1, -1, r).reshape(sq, -1)
-                        rows = torch.arange(sq, device=q.device).unsqueeze(1).expand_as(exp_toks)
-                        mask[rows[exp_val], exp_toks[exp_val]] = True
-                    # Multi-turn previous delta tokens remain visible
-                    if prev_delta_len > 0:
-                        mask[:, repo_past_toks : repo_past_toks + prev_delta_len] = True
-                    if extra_q is not None:
-                        # Exact modeling_qwen4_moe.py:1165-1167: unfinished tail tokens (`0..r-1`) of current block
-                        local_t = torch.arange(q0, q1, dtype=torch.long, device=q.device)
-                        blk_start_t = ((local_t + 1) // r) * r
-                        for off in range(r - 1):
-                            cand_t = blk_start_t + off
-                            in_tail = cand_t <= local_t
-                            if in_tail.any():
-                                r_idx = torch.nonzero(in_tail, as_tuple=False).reshape(-1)
-                                mask[r_idx, repo_past_toks + prev_delta_len + cand_t[r_idx]] = True
-                        # Safety: ensure self-token is always visible if k_top==0
-                        self_rows = torch.arange(sq, device=q.device)
-                        mask[self_rows, repo_past_toks + prev_delta_len + local_t] = True
-                    else:
-                        # Dense causal over query delta tokens
-                        q_pos = torch.arange(q0, q1, dtype=torch.long, device=q.device).unsqueeze(1)
-                        k_pos = torch.arange(seq_len, dtype=torch.long, device=q.device).unsqueeze(0)
-                        mask[:, repo_past_toks + prev_delta_len :] = k_pos <= q_pos
-                    return mask
-
-                attn_out = self._run_sparse_masked_gqa_sdpa(
-                    q=q, k=k_all, v=v_all, mask_builder=_build_qp_mask, scaling=scaling, q_sub_chunk=128
-                )
 
                 # Prime S==1 decode working set with ONLY token -1's exact top-K blocks (<= 512 blocks,
                 # keeping dec_working_kv_bytes flat ~38 MiB and zero cross-token dilution!).
                 last_hot_slots: List[int] = []
                 last_tail_slots: List[int] = []
                 last_nvme_blks: List[int] = []
-                nvme_pos_map = {b: i for i, b in enumerate(nvme_fetch_ids)}
+                nvme_pos_map = {b: i for i, b in enumerate(final_nvme_fetch_ids)}
                 last_nvme_indices: List[int] = []
 
                 for b in last_repo_blks:
@@ -3011,13 +3379,13 @@ class Qwen4HKVCudaEngine:
                 qc.dec_hot_hit_slots[dense_li] = last_hot_slots
                 qc.dec_tail_hit_slots[dense_li] = last_tail_slots
                 qc.dec_block_ids[dense_li] = last_nvme_blks
-                if nvme_k is not None and nvme_v is not None and last_nvme_indices:
-                    if len(last_nvme_indices) == len(nvme_fetch_ids):
-                        qc.dec_k[dense_li] = nvme_k
-                        qc.dec_v[dense_li] = nvme_v
+                if final_nvme_k is not None and final_nvme_v is not None and last_nvme_indices:
+                    if len(last_nvme_indices) == len(final_nvme_fetch_ids):
+                        qc.dec_k[dense_li] = final_nvme_k
+                        qc.dec_v[dense_li] = final_nvme_v
                     else:
-                        qc.dec_k[dense_li] = self._gather_resident_slots(nvme_k, last_nvme_indices, r, q.dtype)
-                        qc.dec_v[dense_li] = self._gather_resident_slots(nvme_v, last_nvme_indices, r, q.dtype)
+                        qc.dec_k[dense_li] = self._gather_resident_slots(final_nvme_k, last_nvme_indices, r, q.dtype)
+                        qc.dec_v[dense_li] = self._gather_resident_slots(final_nvme_v, last_nvme_indices, r, q.dtype)
                 else:
                     qc.dec_k[dense_li] = None
                     qc.dec_v[dense_li] = None
@@ -3346,6 +3714,8 @@ class Qwen4HKVCudaEngine:
         initial_ssm_cache: Any,
         start_pos_offset: int,
         chunk_size: int,
+        initial_rolling_k: Optional[List[Optional[torch.Tensor]]] = None,
+        initial_rolling_v: Optional[List[Optional[torch.Tensor]]] = None,
     ) -> Tuple[Any, List[float]]:
         """Stream block-aligned `token_ids` through `model`, flushing int8 KV blocks to NVMe."""
         device = _infer_model_device(model)
@@ -3355,8 +3725,12 @@ class Qwen4HKVCudaEngine:
         past_cache = initial_ssm_cache
         all_salience: List[float] = []
 
-        rolling_k: List[Optional[torch.Tensor]] = [None] * n_full
-        rolling_v: List[Optional[torch.Tensor]] = [None] * n_full
+        rolling_k: List[Optional[torch.Tensor]] = (
+            list(initial_rolling_k) if initial_rolling_k is not None else [None] * n_full
+        )
+        rolling_v: List[Optional[torch.Tensor]] = (
+            list(initial_rolling_v) if initial_rolling_v is not None else [None] * n_full
+        )
         prefill_win = min(int(cfg.indexer_topk_blocks), 512) * cfg.block_size
 
         eff_chunk = max(cfg.block_size, (int(chunk_size) // cfg.block_size) * cfg.block_size)
@@ -3702,6 +4076,48 @@ class Qwen4HKVCudaEngine:
 
             salience_scores: List[float] = []
             if aligned_ids:
+                # Seed full-attention rolling prefill window with live (non-tombstoned) parent
+                # blocks (strictly bounded O(1) <= prefill_win_blks; fixes Issue #10 where
+                # appended delta files missed live parent KV context on local-window paths).
+                n_full = self.config.num_full_attn_layers
+                seed_k: List[Optional[torch.Tensor]] = [None] * n_full
+                seed_v: List[Optional[torch.Tensor]] = [None] * n_full
+                prefill_win_blks = min(int(self.config.indexer_topk_blocks), 512)
+                if prefill_win_blks > 0:
+                    try:
+                        model_dtype = (
+                            torch.bfloat16
+                            if device.type == "cuda"
+                            else next(model.parameters()).dtype
+                        )
+                    except StopIteration:
+                        model_dtype = torch.float32
+                    with self.store.open_reader_from_handle(parent_handle) as parent_reader:
+                        live_parent_blks = [
+                            b
+                            for b in range(parent_reader.total_blocks)
+                            if b not in diff_plan.tombstoned_blocks
+                        ]
+                        if len(live_parent_blks) > prefill_win_blks:
+                            sink_blks = min(4, prefill_win_blks // 4)
+                            tail_blks = prefill_win_blks - sink_blks
+                            if sink_blks > 0:
+                                seed_blks = live_parent_blks[:sink_blks] + live_parent_blks[-tail_blks:]
+                            else:
+                                seed_blks = live_parent_blks[-prefill_win_blks:]
+                        else:
+                            seed_blks = live_parent_blks
+                        if seed_blks:
+                            for li in range(n_full):
+                                pk_i8, pv_i8, pks, pvs = parent_reader.gather_blocks(
+                                    li, seed_blks, device=device
+                                )
+                                sk, sv = dequant_kv_blocks_triton(
+                                    pk_i8, pv_i8, pks, pvs, out_dtype=model_dtype
+                                )
+                                seed_k[li] = sk.detach().contiguous()
+                                seed_v[li] = sv.detach().contiguous()
+                                del pk_i8, pv_i8, pks, pvs
                 ssm_cache, salience_scores = self._stream_prefill_into_writer(
                     model=model,
                     hook_info=hook_info,
@@ -3710,7 +4126,11 @@ class Qwen4HKVCudaEngine:
                     initial_ssm_cache=ssm_cache,
                     start_pos_offset=delta_start_tok,
                     chunk_size=eff_chunk,
+                    initial_rolling_k=seed_k,
+                    initial_rolling_v=seed_v,
                 )
+                seed_k.clear()
+                seed_v.clear()
 
             for path, (b0, b1) in added_ranges.items():
                 writer.register_file_range(path, b0, b1, metadata=added_meta.get(path))

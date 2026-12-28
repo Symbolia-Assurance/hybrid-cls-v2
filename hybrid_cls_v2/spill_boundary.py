@@ -210,7 +210,7 @@ class WholeSymbolSpillBoundary:
 
     @property
     def popcount(self) -> int:
-        return int(sum(int(b).bit_count() for b in self.bloom.tolist()))
+        return int(sum(bin(int(b)).count("1") for b in self.bloom.tolist()))
 
     @property
     def bloom_fill_ratio(self) -> float:

@@ -711,7 +711,8 @@ class TestVLLMDFlash2ConfigAndCompatibility(unittest.TestCase):
         self.assertEqual(out["speculative_config"]["model"], DFLASH2_DEFAULT_MODEL_ID)
         self.assertEqual(out["speculative_config"]["num_speculative_tokens"], 7)
         self.assertEqual(out["speculative_config"]["draft_sample_method"], "greedy")
-        self.assertAlmostEqual(out["speculative_config"]["draft_temperature_scale"], 0.6, places=6)
+        # vLLM 0.36+ SpeculativeConfig rejects positive draft_temperature_scale under greedy
+        self.assertNotIn("draft_temperature_scale", out["speculative_config"])
         self.assertEqual(tuple(out["target_layer_ids"]), (19, 23, 27, 31, 35))
         self.assertEqual(out["block_size"], 8)
 
@@ -859,6 +860,37 @@ class TestVLLMDFlash2ConfigAndCompatibility(unittest.TestCase):
                 conn.close()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_build_bounded_dflash2_draft_overlay_rewrites_only_max_pos(self) -> None:
+        """Pure-stdlib bounded DFlash 2 RoPE overlay preserves weights and fails closed on oversize cap."""
+        from hkv_cuda_l4 import build_bounded_dflash2_draft_overlay
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            dst = Path(td) / "dst"
+            src.mkdir()
+            (src / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["DFlash2DraftModel"],
+                        "transformer_layer_config": {
+                            "max_position_embeddings": 1048576,
+                            "num_attention_heads": 16,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (src / "model.safetensors").write_bytes(b"FAKEWEIGHTS")
+            out = build_bounded_dflash2_draft_overlay(src, dst, max_position_embeddings=131072)
+            self.assertEqual(out, dst)
+            patched = json.loads((dst / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(patched["transformer_layer_config"]["max_position_embeddings"], 131072)
+            self.assertEqual(patched["transformer_layer_config"]["num_attention_heads"], 16)
+            self.assertTrue((dst / "model.safetensors").is_symlink())
+            self.assertEqual((dst / "model.safetensors").read_bytes(), b"FAKEWEIGHTS")
+            with self.assertRaises(ValueError):
+                build_bounded_dflash2_draft_overlay(src, Path(td) / "bad", max_position_embeddings=2097152)
 
 
 # ---------------------------------------------------------------------------

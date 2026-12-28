@@ -3,8 +3,23 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Tuple
+
+LEGACY_INSECURE_DEFAULT_HMAC_KEY: bytes = b"hybrid-cls-v2-isolation-default-v1"
+MIN_ISOLATION_HMAC_KEY_BYTES: int = 16
+_PROCESS_EPHEMERAL_HMAC_KEY: bytes = os.urandom(32)
+
+
+def _default_isolation_hmac_key() -> bytes:
+    """Return ``CLSV2_HMAC_KEY`` from env when set, else a per-process 256-bit CSPRNG secret (Issue #13)."""
+    env_val = os.environ.get("CLSV2_HMAC_KEY", "").strip()
+    if env_val:
+        if env_val.startswith("hex:"):
+            return bytes.fromhex(env_val[4:].strip())
+        return env_val.encode("utf-8")
+    return _PROCESS_EPHEMERAL_HMAC_KEY
 
 DEFAULT_LORA_TARGETS: Tuple[str, ...] = (
     "q_proj",
@@ -67,10 +82,11 @@ class CLSV2Config:
     excess_bits_spill_threshold: float = 48.0
     noise_dominant_threshold: float = 0.80
 
-    # Per-repo cryptographic isolation & determinism
+    # Per-repo cryptographic isolation & determinism (Issue #13: CSPRNG default, never public constant)
     isolation_hmac_key: bytes = field(
-        default=b"hybrid-cls-v2-isolation-default-v1", repr=False
+        default_factory=_default_isolation_hmac_key, repr=False
     )
+    allow_insecure_dev_hmac_key: bool = False
     seed: int = 2026
 
     def __post_init__(self) -> None:
@@ -98,6 +114,22 @@ class CLSV2Config:
             raise ValueError(
                 f"ttt_micro_chunk_size must be >= 0, got {self.ttt_micro_chunk_size}"
             )
+        if not isinstance(self.isolation_hmac_key, (bytes, bytearray)) or len(self.isolation_hmac_key) == 0:
+            raise ValueError("isolation_hmac_key must be non-empty bytes")
+        self.isolation_hmac_key = bytes(self.isolation_hmac_key)
+        self.allow_insecure_dev_hmac_key = bool(self.allow_insecure_dev_hmac_key)
+        if not self.allow_insecure_dev_hmac_key:
+            if self.isolation_hmac_key == LEGACY_INSECURE_DEFAULT_HMAC_KEY:
+                raise ValueError(
+                    "Refusing public hardcoded legacy default HMAC key; supply a private >=16-byte "
+                    "isolation_hmac_key (or set CLSV2_HMAC_KEY env, or allow_insecure_dev_hmac_key=True "
+                    "for offline dev fixtures only)."
+                )
+            if len(self.isolation_hmac_key) < MIN_ISOLATION_HMAC_KEY_BYTES:
+                raise ValueError(
+                    f"isolation_hmac_key must be >= {MIN_ISOLATION_HMAC_KEY_BYTES} bytes, "
+                    f"got {len(self.isolation_hmac_key)}"
+                )
         if self.lm_head_chunk_size < 0:
             raise ValueError(
                 f"lm_head_chunk_size must be >= 0, got {self.lm_head_chunk_size}"

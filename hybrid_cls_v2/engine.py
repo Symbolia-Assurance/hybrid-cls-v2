@@ -21,7 +21,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
-from .config import CLSV2Config
+from .config import CLSV2Config, LEGACY_INSECURE_DEFAULT_HMAC_KEY, _default_isolation_hmac_key
 from .hippocampus import HippocampusEpisodicStore, PackedHippocampus, SessionKVCache
 from .model_compat import infer_vocab_size, model_forward
 from .neocortex import NeocortexFastWeights, PackedNeocortex, enforce_fp32_routers
@@ -29,7 +29,7 @@ from .router import AmbientSurprisalRouter
 from .spill_boundary import SpillDecision
 
 _SER_MAGIC = b"CLSV2REG"
-_SER_VERSION = 1
+_SER_VERSION = 2
 
 
 def _hash_repo_id(repo_id: Optional[str]) -> bytes:
@@ -37,16 +37,66 @@ def _hash_repo_id(repo_id: Optional[str]) -> bytes:
     return hashlib.sha256(raw).digest()
 
 
+def _canonical_repo_blob(repo_id: Optional[str]) -> bytes:
+    return (repo_id or "").encode("utf-8")[:256]
+
+
+def _canonical_config_blob(config: CLSV2Config) -> bytes:
+    cfg_dict = {
+        "budget_bytes": config.budget_bytes,
+        "hippocampus_max_fraction": config.hippocampus_max_fraction,
+        "tau_noise_bpb": config.tau_noise_bpb,
+        "bloom_bytes": config.bloom_bytes,
+        "bloom_saturation_threshold": config.bloom_saturation_threshold,
+        "lora_targets": list(config.lora_targets),
+        "fp32_router_guard": config.fp32_router_guard,
+        "ttt_steps": config.ttt_steps,
+        "window_span_bytes": config.window_span_bytes,
+        "session_cache_kv": config.session_cache_kv,
+        "kv_quant_bits": config.kv_quant_bits,
+        "max_hippocampus_tokens": config.max_hippocampus_tokens,
+        "max_episodic_spans": config.max_episodic_spans,
+        "bloom_num_hashes": config.bloom_num_hashes,
+        "excess_bits_spill_threshold": config.excess_bits_spill_threshold,
+        "noise_dominant_threshold": config.noise_dominant_threshold,
+        "salience_mode": config.salience_mode,
+    }
+    return json.dumps(cfg_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _canonical_meta_blob(meta: Dict[str, Any]) -> bytes:
+    return json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
 def _compute_isolation_tag(
     repo_id_hash: bytes,
+    repo_blob: bytes,
+    cfg_blob: bytes,
+    meta_blob: bytes,
     neocortex_blob: bytes,
     hippocampus_blob: bytes,
     hmac_key: bytes,
+    *,
+    version: int = _SER_VERSION,
 ) -> bytes:
+    """Compute HMAC-SHA256 over the full header (magic, version, repo_id_hash, all 5 lengths) and all 5 blobs (Issue #14 fix)."""
     mac = hmac.new(hmac_key, digestmod=hashlib.sha256)
     mac.update(_SER_MAGIC)
+    mac.update(struct.pack("<I", int(version)))
     mac.update(repo_id_hash)
-    mac.update(struct.pack("<II", len(neocortex_blob), len(hippocampus_blob)))
+    mac.update(
+        struct.pack(
+            "<IIIII",
+            len(repo_blob),
+            len(cfg_blob),
+            len(meta_blob),
+            len(neocortex_blob),
+            len(hippocampus_blob),
+        )
+    )
+    mac.update(repo_blob)
+    mac.update(cfg_blob)
+    mac.update(meta_blob)
     mac.update(neocortex_blob)
     mac.update(hippocampus_blob)
     return mac.digest()
@@ -148,44 +198,35 @@ class CLSV2Register:
         expected_repo_id: Optional[str],
         hmac_key: Optional[bytes] = None,
     ) -> bool:
-        """Verify strict per-repo HMAC-SHA256 isolation tag and repo identity."""
+        """Verify strict per-repo HMAC-SHA256 isolation tag and repo identity over all register blobs."""
         key = hmac_key if hmac_key is not None else self.config.isolation_hmac_key
         exp_hash = _hash_repo_id(expected_repo_id)
         if not hmac.compare_digest(self.repo_id_hash, exp_hash):
             return False
+        if (self.repo_id or "") != (expected_repo_id or ""):
+            return False
+        repo_blob = _canonical_repo_blob(self.repo_id)
+        cfg_blob = _canonical_config_blob(self.config)
+        meta_blob = _canonical_meta_blob(self.meta)
         neo_blob = self.neocortex.to_bytes()
         hip_blob = self.hippocampus.to_bytes()
-        expected_tag = _compute_isolation_tag(exp_hash, neo_blob, hip_blob, key)
+        expected_tag = _compute_isolation_tag(
+            exp_hash, repo_blob, cfg_blob, meta_blob, neo_blob, hip_blob, key
+        )
         return hmac.compare_digest(self.isolation_tag, expected_tag)
 
     def serialize(self, hmac_key: Optional[bytes] = None) -> bytes:
-        """Serialize register with strict per-repo HMAC-SHA256 authentication tag."""
+        """Serialize register with strict per-repo HMAC-SHA256 authentication tag over all blobs & lengths."""
         key = hmac_key if hmac_key is not None else self.config.isolation_hmac_key
-        cfg_dict = {
-            "budget_bytes": self.config.budget_bytes,
-            "hippocampus_max_fraction": self.config.hippocampus_max_fraction,
-            "tau_noise_bpb": self.config.tau_noise_bpb,
-            "bloom_bytes": self.config.bloom_bytes,
-            "bloom_saturation_threshold": self.config.bloom_saturation_threshold,
-            "lora_targets": list(self.config.lora_targets),
-            "fp32_router_guard": self.config.fp32_router_guard,
-            "ttt_steps": self.config.ttt_steps,
-            "window_span_bytes": self.config.window_span_bytes,
-            "session_cache_kv": self.config.session_cache_kv,
-            "kv_quant_bits": self.config.kv_quant_bits,
-            "max_hippocampus_tokens": self.config.max_hippocampus_tokens,
-            "max_episodic_spans": self.config.max_episodic_spans,
-            "bloom_num_hashes": self.config.bloom_num_hashes,
-            "excess_bits_spill_threshold": self.config.excess_bits_spill_threshold,
-            "noise_dominant_threshold": self.config.noise_dominant_threshold,
-        }
-        cfg_blob = json.dumps(cfg_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        meta_blob = json.dumps(self.meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        repo_blob = (self.repo_id or "").encode("utf-8")[:256]
+        cfg_blob = _canonical_config_blob(self.config)
+        meta_blob = _canonical_meta_blob(self.meta)
+        repo_blob = _canonical_repo_blob(self.repo_id)
         neo_blob = self.neocortex.to_bytes()
         hip_blob = self.hippocampus.to_bytes()
 
-        tag = _compute_isolation_tag(self.repo_id_hash, neo_blob, hip_blob, key)
+        tag = _compute_isolation_tag(
+            self.repo_id_hash, repo_blob, cfg_blob, meta_blob, neo_blob, hip_blob, key
+        )
         header = struct.pack(
             "<8sI32s32sIIIII",
             _SER_MAGIC,
@@ -206,8 +247,10 @@ class CLSV2Register:
         data: bytes,
         expected_repo_id: Optional[str] = None,
         hmac_key: Optional[bytes] = None,
+        *,
+        allow_insecure_dev_hmac_key: bool = False,
     ) -> "CLSV2Register":
-        """Deserialize register and strictly enforce HMAC-SHA256 & per-repo isolation."""
+        """Deserialize register and strictly enforce HMAC-SHA256 BEFORE parsing any untrusted JSON (Issue #14 fix)."""
         hdr_size = struct.calcsize("<8sI32s32sIIIII")
         if len(data) < hdr_size:
             raise ValueError("Truncated CLSV2Register payload")
@@ -242,24 +285,32 @@ class CLSV2Register:
         if pos != len(data):
             raise ValueError("Corrupt CLSV2Register byte length")
 
-        cfg_dict = json.loads(cfg_blob.decode("utf-8"))
-        cfg_dict["lora_targets"] = tuple(cfg_dict["lora_targets"])
-        key = hmac_key if hmac_key is not None else CLSV2Config().isolation_hmac_key
-        cfg_dict["isolation_hmac_key"] = key
-        config = CLSV2Config(**cfg_dict)
+        key = bytes(hmac_key) if hmac_key is not None else _default_isolation_hmac_key()
+        if not allow_insecure_dev_hmac_key and key == LEGACY_INSECURE_DEFAULT_HMAC_KEY:
+            raise ValueError("Refusing public hardcoded legacy default HMAC key during deserialize")
 
-        # Verify HMAC integrity first
-        expected_tag = _compute_isolation_tag(repo_id_hash, neo_blob, hip_blob, key)
+        # 1. Verify HMAC integrity STRICTLY FIRST — covering full header + all 5 blobs — BEFORE JSON parsing!
+        expected_tag = _compute_isolation_tag(
+            repo_id_hash, repo_blob, cfg_blob, meta_blob, neo_blob, hip_blob, key, version=version
+        )
         if not hmac.compare_digest(tag, expected_tag):
             raise ValueError("CLSV2Register HMAC integrity/isolation verification failed")
 
-        # Enforce strict per-repo identity if caller provided expected_repo_id
+        # 2. Decode repo_id and enforce BOTH hash AND exact string identity!
+        repo_id = repo_blob.decode("utf-8") if repo_len > 0 else None
+        if not hmac.compare_digest(repo_id_hash, _hash_repo_id(repo_id)):
+            raise ValueError("CLSV2Register repo_blob does not match authenticated repo_id_hash")
         if expected_repo_id is not None:
             exp_hash = _hash_repo_id(expected_repo_id)
-            if not hmac.compare_digest(repo_id_hash, exp_hash):
+            if not hmac.compare_digest(repo_id_hash, exp_hash) or (repo_id or "") != expected_repo_id:
                 raise ValueError("CLSV2Register cross-repo isolation mismatch")
 
-        repo_id = repo_blob.decode("utf-8") if repo_len > 0 else None
+        # 3. Only parse authenticated JSON/tensor blobs after HMAC succeeds!
+        cfg_dict = json.loads(cfg_blob.decode("utf-8"))
+        cfg_dict["lora_targets"] = tuple(cfg_dict["lora_targets"])
+        cfg_dict["isolation_hmac_key"] = key
+        cfg_dict["allow_insecure_dev_hmac_key"] = bool(allow_insecure_dev_hmac_key)
+        config = CLSV2Config(**cfg_dict)
         meta = json.loads(meta_blob.decode("utf-8"))
         neo = PackedNeocortex.from_bytes(neo_blob)
         hip = PackedHippocampus.from_bytes(hip_blob)
@@ -393,9 +444,6 @@ class CLSV2Engine:
         repo_hash = _hash_repo_id(repo_id)
         neo_blob = packed_neo.to_bytes()
         hip_blob = packed_hip.to_bytes()
-        iso_tag = _compute_isolation_tag(
-            repo_hash, neo_blob, hip_blob, self.config.isolation_hmac_key
-        )
 
         prefill_ms = (time.perf_counter() - t0) * 1000.0
         total_flops = float(profile.flops + neo_stats.get("neocortex_flops", 0.0))
@@ -422,6 +470,15 @@ class CLSV2Engine:
             "lora_rank": float(neo_stats.get("lora_rank", 0.0)),
             "lora_target_count": float(neo_stats.get("lora_target_count", 0.0)),
         }
+        iso_tag = _compute_isolation_tag(
+            repo_hash,
+            _canonical_repo_blob(repo_id),
+            _canonical_config_blob(self.config),
+            _canonical_meta_blob(meta),
+            neo_blob,
+            hip_blob,
+            self.config.isolation_hmac_key,
+        )
 
         register = CLSV2Register(
             config=self.config,
@@ -514,9 +571,6 @@ class CLSV2Engine:
         repo_hash = base_register.repo_id_hash
         neo_blob = packed_neo.to_bytes()
         hip_blob = packed_hip.to_bytes()
-        iso_tag = _compute_isolation_tag(
-            repo_hash, neo_blob, hip_blob, self.config.isolation_hmac_key
-        )
 
         update_ms = (time.perf_counter() - t0) * 1000.0
         diff_flops = float(diff_profile.flops + neo_stats.get("neocortex_flops", 0.0))
@@ -541,6 +595,15 @@ class CLSV2Engine:
                 neo_stats.get("lora_target_count", prev_meta.get("lora_target_count", 0.0))
             ),
         }
+        iso_tag = _compute_isolation_tag(
+            repo_hash,
+            _canonical_repo_blob(repo_id),
+            _canonical_config_blob(self.config),
+            _canonical_meta_blob(meta),
+            neo_blob,
+            hip_blob,
+            self.config.isolation_hmac_key,
+        )
 
         updated = CLSV2Register(
             config=self.config,
