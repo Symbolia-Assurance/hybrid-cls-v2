@@ -23,6 +23,8 @@ jobs:
           python -m pip install -e ".[dev]"
       - name: Run unit & adversarial test suite
         run: pytest -v
+      - name: Verify README benchmark cells against raw L40S JSON receipt
+        run: python scripts/verify_receipts.py --readme README.md --receipt benchmarks/results/l40s_hkv_cuda_v100_results.json
       - name: Run CPU quickstart example
         run: python examples/quickstart_o1_memory.py
       - name: Run CPU dry-run benchmark (4k -> 16k)

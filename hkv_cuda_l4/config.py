@@ -21,12 +21,15 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
 DIRECT_IO_ALIGNMENT: int = 4096
 DEFAULT_HMAC_DEV_SECRET: bytes = b"symbolia-hkv-cuda-l4-dev-secret-override-in-prod"
 QWEN4_35B_FULL_ATTN_LAYERS: Tuple[int, ...] = (3, 7, 11, 15, 19, 23, 27, 31, 35, 39)
+DFLASH2_DEFAULT_MODEL_ID: str = "RedHatAI/Qwen4-35B-A3B-speculator.dflash2"
+DFLASH2_QWEN4_TARGET_LAYERS: Tuple[int, ...] = (19, 23, 27, 31, 35)
 
 
 def ceil_align(n: int, align: int = DIRECT_IO_ALIGNMENT) -> int:
@@ -53,6 +56,26 @@ def _next_pow2_ge(n: int, minimum: int = 64) -> int:
     while p < val:
         p <<= 1
     return p
+
+
+def compute_staggered_refresh_phases(
+    num_full_attn_layers: int,
+    refresh_interval: int,
+) -> Tuple[int, ...]:
+    """Compute HorizonKV v0.3.0 forward-staggered per-layer decode refresh phases.
+
+    Distributes ``num_full_attn_layers`` evenly across ``[0, refresh_interval)``
+    using ``phase_j = (j * ri) // n_layers`` so every layer remains fresh for at
+    least ``ri`` decode steps and from step ``ri`` onward at most
+    ``ceil(num_full_attn_layers / refresh_interval)`` layers refresh per step.
+    """
+    if isinstance(num_full_attn_layers, bool) or not isinstance(num_full_attn_layers, int) or num_full_attn_layers < 0:
+        raise ValueError(f"num_full_attn_layers must be an int >= 0, got {num_full_attn_layers!r}")
+    if isinstance(refresh_interval, bool) or not isinstance(refresh_interval, int) or refresh_interval <= 0:
+        raise ValueError(f"refresh_interval must be an int >= 1, got {refresh_interval!r}")
+    if num_full_attn_layers == 0:
+        return ()
+    return tuple((j * refresh_interval) // num_full_attn_layers for j in range(num_full_attn_layers))
 
 
 @dataclass
@@ -89,6 +112,24 @@ class HKVCudaL4Config:
     sbox_activation_min_sboxes: int = 400
     sbox_top_k: int = 256
     enable_hot_state_bundle: bool = True
+    # v1.2.0: MFlashKV-inspired 3-layer-ahead async NVMe prefetch + shared GPU page cache (opt-in)
+    enable_async_prefetch: bool = False
+    prefetch_lookahead_layers: int = 3
+    prefetch_candidate_multiplier: float = 1.5
+    shared_page_cache_mb: int = 0
+    strict_reselect_sync_fallback: bool = True
+    lookahead_patch_sha256: str = ""
+    # v1.2.0: Zero-retraining adaptive tail-mass top-K widening ladder (e.g. (64, 128, 256, 512))
+    adaptive_topk_ladder: Tuple[int, ...] = ()
+    adaptive_tail_mass_threshold: float = 0.0
+    # v1.3.0 (HorizonKV v0.3.0 MIT): Opt-in AES-256-GCM L4 AEAD + staggered per-layer decode refresh
+    encrypt_l4: bool = False
+    stagger_decode_refresh: bool = False
+    # v1.4.0 (DFlash 2 Apache-2.0): Opt-in parallel block-diffusion speculative decoding
+    enable_dflash2_speculative: bool = False
+    dflash2_block_size: int = 8
+    dflash2_target_layer_ids: Tuple[int, ...] = DFLASH2_QWEN4_TARGET_LAYERS
+    dflash2_model_id: str = DFLASH2_DEFAULT_MODEL_ID
 
     def __post_init__(self) -> None:
         if self.num_full_attn_layers <= 0:
@@ -130,6 +171,73 @@ class HKVCudaL4Config:
             )
         if self.sbox_top_k <= 0:
             raise ValueError(f"sbox_top_k must be > 0, got {self.sbox_top_k}")
+        if isinstance(self.prefetch_lookahead_layers, bool) or self.prefetch_lookahead_layers < 0:
+            raise ValueError(
+                f"prefetch_lookahead_layers must be >= 0, got {self.prefetch_lookahead_layers}"
+            )
+        self.prefetch_candidate_multiplier = float(self.prefetch_candidate_multiplier)
+        if (
+            not math.isfinite(self.prefetch_candidate_multiplier)
+            or self.prefetch_candidate_multiplier < 1.0
+        ):
+            raise ValueError(
+                f"prefetch_candidate_multiplier must be finite and >= 1.0, got {self.prefetch_candidate_multiplier}"
+            )
+        if isinstance(self.shared_page_cache_mb, bool) or self.shared_page_cache_mb < 0:
+            raise ValueError(
+                f"shared_page_cache_mb must be >= 0, got {self.shared_page_cache_mb}"
+            )
+        self.enable_async_prefetch = bool(self.enable_async_prefetch)
+        self.strict_reselect_sync_fallback = bool(self.strict_reselect_sync_fallback)
+        self.lookahead_patch_sha256 = str(self.lookahead_patch_sha256 or "").strip().lower()
+        self.adaptive_tail_mass_threshold = float(self.adaptive_tail_mass_threshold)
+        if (
+            not math.isfinite(self.adaptive_tail_mass_threshold)
+            or not (0.0 <= self.adaptive_tail_mass_threshold <= 1.0)
+        ):
+            raise ValueError(
+                f"adaptive_tail_mass_threshold must be in [0.0, 1.0], got {self.adaptive_tail_mass_threshold}"
+            )
+        raw_ladder = tuple(self.adaptive_topk_ladder) if self.adaptive_topk_ladder else ()
+        validated_ladder = []
+        for k_val in raw_ladder:
+            if isinstance(k_val, bool) or not isinstance(k_val, int) or k_val <= 0:
+                raise ValueError(f"adaptive_topk_ladder entries must be positive ints, got {k_val!r}")
+            if validated_ladder and k_val <= validated_ladder[-1]:
+                raise ValueError(
+                    f"adaptive_topk_ladder must be strictly ascending, got {raw_ladder!r}"
+                )
+            validated_ladder.append(int(k_val))
+        self.adaptive_topk_ladder = tuple(validated_ladder)
+        self.encrypt_l4 = bool(self.encrypt_l4)
+        self.stagger_decode_refresh = bool(self.stagger_decode_refresh)
+        self.enable_dflash2_speculative = bool(self.enable_dflash2_speculative)
+        if (
+            isinstance(self.dflash2_block_size, bool)
+            or not isinstance(self.dflash2_block_size, int)
+            or self.dflash2_block_size < 2
+        ):
+            raise ValueError(
+                f"dflash2_block_size must be an int >= 2, got {self.dflash2_block_size!r}"
+            )
+        raw_df_layers = tuple(self.dflash2_target_layer_ids)
+        if not raw_df_layers:
+            raise ValueError("dflash2_target_layer_ids must be non-empty")
+        validated_df_layers = []
+        seen_df_layers = set()
+        for lid in raw_df_layers:
+            if isinstance(lid, bool) or not isinstance(lid, int) or lid < 0:
+                raise ValueError(
+                    f"dflash2_target_layer_ids entries must be non-negative ints, got {lid!r}"
+                )
+            if lid in seen_df_layers:
+                raise ValueError(f"dflash2_target_layer_ids contains duplicate layer {lid}")
+            seen_df_layers.add(lid)
+            validated_df_layers.append(int(lid))
+        self.dflash2_target_layer_ids = tuple(validated_df_layers)
+        if not isinstance(self.dflash2_model_id, str) or not self.dflash2_model_id.strip():
+            raise ValueError(f"dflash2_model_id must be a non-empty str, got {self.dflash2_model_id!r}")
+        self.dflash2_model_id = self.dflash2_model_id.strip()
 
         if self.full_attn_layer_indices is not None:
             indices = tuple(int(i) for i in self.full_attn_layer_indices)
@@ -219,6 +327,11 @@ class HKVCudaL4Config:
         """
         return self.kv_block_bytes + self.idx_block_bytes + self.scl_block_bytes
 
+    @property
+    def shared_page_cache_bytes(self) -> int:
+        """Exact byte budget for the optional multi-tenant ``SharedGPUPageCache``."""
+        return int(self.shared_page_cache_mb) * 1024 * 1024
+
     def layout_signature(self) -> Dict[str, int]:
         """Exact binary layout metadata persisted inside HMAC-signed manifests."""
         return {
@@ -256,6 +369,20 @@ class HKVCudaL4Config:
             "idx_block_bytes": self.idx_block_bytes,
             "scl_block_bytes": self.scl_block_bytes,
             "bytes_per_block_per_layer": self.bytes_per_block_per_layer,
+            "enable_async_prefetch": self.enable_async_prefetch,
+            "prefetch_lookahead_layers": self.prefetch_lookahead_layers,
+            "prefetch_candidate_multiplier": self.prefetch_candidate_multiplier,
+            "shared_page_cache_mb": self.shared_page_cache_mb,
+            "strict_reselect_sync_fallback": self.strict_reselect_sync_fallback,
+            "lookahead_patch_sha256": self.lookahead_patch_sha256,
+            "adaptive_topk_ladder": list(self.adaptive_topk_ladder),
+            "adaptive_tail_mass_threshold": self.adaptive_tail_mass_threshold,
+            "encrypt_l4": self.encrypt_l4,
+            "stagger_decode_refresh": self.stagger_decode_refresh,
+            "enable_dflash2_speculative": self.enable_dflash2_speculative,
+            "dflash2_block_size": self.dflash2_block_size,
+            "dflash2_target_layer_ids": list(self.dflash2_target_layer_ids),
+            "dflash2_model_id": self.dflash2_model_id,
         }
 
     @classmethod

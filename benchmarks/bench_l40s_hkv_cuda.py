@@ -184,11 +184,8 @@ def _read_proc_self_io() -> Dict[str, Optional[int]]:
 
 
 def _auto_detect_nvme_dir() -> str:
-    """Auto-detect local NVMe mount (or `$HKV_NVME_DIR`) or fall back to `/var/tmp/hkv_nvme`."""
-    env_dir = os.environ.get("HKV_NVME_DIR")
-    if env_dir and os.path.isdir(env_dir) and os.access(env_dir, os.W_OK):
-        return str(Path(env_dir) / "hkv_bench_run")
-    for cand in ("/mnt/hkv_nvme", "/mnt/nvme"):
+    """Auto-detect local NVMe mount on AWS g6e or fall back to `/var/tmp/hkv_nvme`."""
+    for cand in ("/mnt/hkv_nvme", "/opt/dlami/nvme"):
         p = Path(cand)
         if p.is_dir() and os.access(cand, os.W_OK):
             return str(p / "hkv_bench_run")
@@ -320,6 +317,8 @@ def load_gpu_model_and_tokenizer(
     if not torch.cuda.is_available():
         raise RuntimeError("--mode gpu requires a CUDA GPU.")
     os.environ.setdefault("UNSLOTH_COMPILE_DISABLE", "1")
+    if os.path.isdir("/opt/mc95c/hf-cache/hub") and "HF_HUB_CACHE" not in os.environ:
+        os.environ["HF_HUB_CACHE"] = "/opt/mc95c/hf-cache/hub"
 
     model: Optional[nn.Module] = None
     tokenizer: Any = None

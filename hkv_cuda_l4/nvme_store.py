@@ -54,6 +54,14 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .config import DIRECT_IO_ALIGNMENT, HKVCudaL4Config, ceil_4096
+from .crypto import (
+    CRYPTO_METADATA_KEY,
+    L4_ENCRYPTION_SCHEME,
+    L4_TAG_RECORD_BYTES,
+    L4IntegrityError,
+    L4SessionCipher,
+    L4ShreddedError,
+)
 from .diff_manifest import (
     DiffCommitPlan,
     FileBlockManifest,
@@ -136,6 +144,55 @@ def _mkdir_secure(path: str, mode: int = 0o700) -> None:
         os.chmod(path, mode)
     except OSError:
         pass
+
+
+def _verify_manifest_crypto(
+    manifest: FileBlockManifest,
+    encrypt_l4: bool,
+    session_cipher: Optional[L4SessionCipher],
+) -> None:
+    """Fail-closed verification of manifest encryption metadata against store cipher state."""
+    enc_meta = manifest.file_metadata.get(CRYPTO_METADATA_KEY)
+    if enc_meta is not None:
+        if not isinstance(enc_meta, Mapping):
+            raise L4IntegrityError(
+                f"Corrupt {CRYPTO_METADATA_KEY!r} entry in manifest (expected mapping)."
+            )
+        scheme = enc_meta.get("encryption_scheme", enc_meta.get("scheme"))
+        if scheme != L4_ENCRYPTION_SCHEME:
+            raise L4IntegrityError(
+                f"Unsupported L4 encryption scheme {scheme!r} in manifest "
+                f"(expected {L4_ENCRYPTION_SCHEME!r})."
+            )
+        trb = enc_meta.get("tag_record_bytes")
+        if trb is not None and int(trb) != L4_TAG_RECORD_BYTES:
+            raise L4IntegrityError(
+                f"Unsupported L4 tag_record_bytes {trb!r} in manifest "
+                f"(expected {L4_TAG_RECORD_BYTES})."
+            )
+        if not encrypt_l4 or session_cipher is None:
+            raise L4IntegrityError(
+                f"Partition {manifest.partition_id!r} is encrypted ({L4_ENCRYPTION_SCHEME}) "
+                "but opened without encrypt_l4=True and an L4SessionCipher."
+            )
+        if session_cipher.is_shredded:
+            raise L4ShreddedError("L4SessionCipher has been crypto-shredded.")
+        salt_hex = enc_meta.get("session_salt_hex")
+        if not isinstance(salt_hex, str) or salt_hex.lower() != session_cipher.session_salt.hex():
+            raise L4IntegrityError(
+                "L4 session_salt_hex mismatch between manifest and L4SessionCipher "
+                "(wrong session key/salt or tampered manifest)."
+            )
+        kc_hex = enc_meta.get("key_check_hex")
+        session_cipher.verify_key_check(str(kc_hex) if kc_hex is not None else "")
+    else:
+        if encrypt_l4 or session_cipher is not None:
+            if session_cipher is not None and session_cipher.is_shredded:
+                raise L4ShreddedError("L4SessionCipher has been crypto-shredded.")
+            raise L4IntegrityError(
+                f"Store expects encrypted partition ({L4_ENCRYPTION_SCHEME}) "
+                f"but manifest for {manifest.partition_id!r} has no encryption metadata."
+            )
 
 
 class AlignedBuffer:
@@ -484,6 +541,10 @@ class PartitionHandle:
     def parent_partition_id(self) -> Optional[str]:
         return self.manifest.parent_partition_id
 
+    @property
+    def is_encrypted(self) -> bool:
+        return CRYPTO_METADATA_KEY in self.manifest.file_metadata
+
 
 class _AlignedStreamWriter:
     """Coalesces sub-4 KiB writes into strictly 4 KiB-aligned ``O_DIRECT`` ``pwritev`` calls."""
@@ -663,6 +724,11 @@ class WriterSession:
         self._kv_writers: Dict[int, _AlignedStreamWriter] = {}
         self._idx_writers: Dict[int, _AlignedStreamWriter] = {}
         self._scl_writers: Dict[int, _AlignedStreamWriter] = {}
+        self._kv_tag_writers: Dict[int, _AlignedStreamWriter] = {}
+        self._idx_tag_writers: Dict[int, _AlignedStreamWriter] = {}
+        self._scl_tag_writers: Dict[int, _AlignedStreamWriter] = {}
+        self._encrypt_l4: bool = bool(self.config.encrypt_l4)
+        self._session_cipher: Optional[L4SessionCipher] = store.session_cipher
         self._layer_local_blocks: Dict[int, int] = {}
         self._file_block_ranges: Dict[str, Tuple[int, int]] = {}
         self._file_metadata: Dict[str, Dict[str, Any]] = {}
@@ -671,6 +737,12 @@ class WriterSession:
         self._hot_state_bytes: int = 0
         self._sealed = False
         self._aborted = False
+
+        if self._encrypt_l4:
+            if self._session_cipher is None:
+                raise L4IntegrityError("encrypt_l4=True requires a non-None L4SessionCipher.")
+            if self._session_cipher.is_shredded:
+                raise L4ShreddedError("Cannot start WriterSession with a crypto-shredded L4SessionCipher.")
 
         try:
             for li in range(self.config.num_full_attn_layers):
@@ -686,10 +758,29 @@ class WriterSession:
                 self._scl_writers[li] = _AlignedStreamWriter(
                     scl_path, self.config.use_direct_io, self.config.file_mode, store._bounce_pool
                 )
+                if self._encrypt_l4:
+                    self._kv_tag_writers[li] = _AlignedStreamWriter(
+                        f"{kv_path}.tag", self.config.use_direct_io, self.config.file_mode, store._bounce_pool
+                    )
+                    self._idx_tag_writers[li] = _AlignedStreamWriter(
+                        f"{idx_path}.tag", self.config.use_direct_io, self.config.file_mode, store._bounce_pool
+                    )
+                    self._scl_tag_writers[li] = _AlignedStreamWriter(
+                        f"{scl_path}.tag", self.config.use_direct_io, self.config.file_mode, store._bounce_pool
+                    )
                 self._layer_local_blocks[li] = 0
         except Exception:
             self.abort()
             raise
+
+    def _require_active_cipher(self) -> Optional[L4SessionCipher]:
+        if not self._encrypt_l4:
+            return None
+        if self._session_cipher is None:
+            raise L4IntegrityError("encrypt_l4=True requires a non-None L4SessionCipher.")
+        if self._session_cipher.is_shredded:
+            raise L4ShreddedError("L4SessionCipher has been crypto-shredded.")
+        return self._session_cipher
 
     @property
     def direct_io_active(self) -> bool:
@@ -752,11 +843,29 @@ class WriterSession:
         if len(scl_bytes) != exp_scl:
             raise ValueError(f"scl_bytes length {len(scl_bytes)} != expected {exp_scl}")
 
+        cipher = self._require_active_cipher()
         local_start = self._layer_local_blocks[li]
         if n > 0:
-            self._kv_writers[li].write(kv_bytes)
-            self._idx_writers[li].write(idx_bytes)
-            self._scl_writers[li].write(scl_bytes)
+            if cipher is not None:
+                kv_ct, kv_tags = cipher.encrypt_records(
+                    self.partition_id, li, "kv", local_start, kv_bytes, self.config.kv_block_bytes
+                )
+                idx_ct, idx_tags = cipher.encrypt_records(
+                    self.partition_id, li, "idx", local_start, idx_bytes, self.config.idx_block_bytes
+                )
+                scl_ct, scl_tags = cipher.encrypt_records(
+                    self.partition_id, li, "scl", local_start, scl_bytes, self.config.scl_block_bytes
+                )
+                self._kv_writers[li].write(kv_ct)
+                self._idx_writers[li].write(idx_ct)
+                self._scl_writers[li].write(scl_ct)
+                self._kv_tag_writers[li].write(kv_tags)
+                self._idx_tag_writers[li].write(idx_tags)
+                self._scl_tag_writers[li].write(scl_tags)
+            else:
+                self._kv_writers[li].write(kv_bytes)
+                self._idx_writers[li].write(idx_bytes)
+                self._scl_writers[li].write(scl_bytes)
             self._layer_local_blocks[li] = local_start + n
         g_start = self.start_block_offset + local_start
         return g_start, g_start + n
@@ -882,12 +991,26 @@ class WriterSession:
         d_idx = cfg.indexer_head_dim
         idx_w = self._idx_writers[li]
         scl_w = self._scl_writers[li]
+        cipher = self._require_active_cipher()
 
         start = 0
         while start < total:
             n = min(c_blks, total - start)
             idx_raw = idx_w.read_range(start * idx_stride, n * idx_stride)
             scl_raw = scl_w.read_range(start * scl_stride, n * scl_stride)
+            if cipher is not None:
+                idx_tags = self._idx_tag_writers[li].read_range(
+                    start * L4_TAG_RECORD_BYTES, n * L4_TAG_RECORD_BYTES
+                )
+                scl_tags = self._scl_tag_writers[li].read_range(
+                    start * L4_TAG_RECORD_BYTES, n * L4_TAG_RECORD_BYTES
+                )
+                idx_raw = cipher.decrypt_records(
+                    self.partition_id, li, "idx", start, idx_raw, idx_tags, idx_stride
+                )
+                scl_raw = cipher.decrypt_records(
+                    self.partition_id, li, "scl", start, scl_raw, scl_tags, scl_stride
+                )
             idx_t = torch.frombuffer(bytearray(idx_raw), dtype=torch.int8).reshape(n, d_idx)
             scl_u8 = torch.frombuffer(bytearray(scl_raw), dtype=torch.uint8).reshape(n, scl_stride)
             idx_scales_t = scl_u8[:, idx_off : idx_off + 2].contiguous().view(torch.float16).reshape(n)
@@ -927,6 +1050,7 @@ class WriterSession:
         scl_stride = cfg.scl_block_bytes
         kv_w = self._kv_writers[li]
         scl_w = self._scl_writers[li]
+        cipher = self._require_active_cipher()
 
         # Coalesce contiguous runs for blazing-fast QD=16 NVMe pread during repo_prefill!
         runs: List[Tuple[int, int, int, int]] = []  # (out_s0, out_s1, blk_lo, blk_hi)
@@ -942,8 +1066,23 @@ class WriterSession:
 
         def _read_run(run_idx: int, blk_lo: int, blk_hi: int) -> None:
             cnt = blk_hi - blk_lo
-            kv_chunks[run_idx] = kv_w.read_range(blk_lo * kv_stride, cnt * kv_stride)
-            scl_chunks[run_idx] = scl_w.read_range(blk_lo * scl_stride, cnt * scl_stride)
+            kv_raw = kv_w.read_range(blk_lo * kv_stride, cnt * kv_stride)
+            scl_raw = scl_w.read_range(blk_lo * scl_stride, cnt * scl_stride)
+            if cipher is not None:
+                kv_tags = self._kv_tag_writers[li].read_range(
+                    blk_lo * L4_TAG_RECORD_BYTES, cnt * L4_TAG_RECORD_BYTES
+                )
+                scl_tags = self._scl_tag_writers[li].read_range(
+                    blk_lo * L4_TAG_RECORD_BYTES, cnt * L4_TAG_RECORD_BYTES
+                )
+                kv_raw = cipher.decrypt_records(
+                    self.partition_id, li, "kv", blk_lo, kv_raw, kv_tags, kv_stride
+                )
+                scl_raw = cipher.decrypt_records(
+                    self.partition_id, li, "scl", blk_lo, scl_raw, scl_tags, scl_stride
+                )
+            kv_chunks[run_idx] = kv_raw
+            scl_chunks[run_idx] = scl_raw
 
         if len(runs) <= 2 or cfg.io_workers <= 1:
             for ri, (_, _, bl, bh) in enumerate(runs):
@@ -998,6 +1137,7 @@ class WriterSession:
         scl_stride = cfg.scl_block_bytes
         kv_w = self._kv_writers[li]
         scl_w = self._scl_writers[li]
+        cipher = self._require_active_cipher()
 
         runs: List[Tuple[int, int]] = []
         s0 = 0
@@ -1011,28 +1151,45 @@ class WriterSession:
         scl_parts: List[bytes] = []
         for blk_lo, blk_hi in runs:
             cnt = blk_hi - blk_lo
-            kv_parts.append(kv_w.read_range(blk_lo * kv_stride, cnt * kv_stride))
-            scl_parts.append(scl_w.read_range(blk_lo * scl_stride, cnt * scl_stride))
+            kv_raw = kv_w.read_range(blk_lo * kv_stride, cnt * kv_stride)
+            scl_raw = scl_w.read_range(blk_lo * scl_stride, cnt * scl_stride)
+            if cipher is not None:
+                kv_tags = self._kv_tag_writers[li].read_range(
+                    blk_lo * L4_TAG_RECORD_BYTES, cnt * L4_TAG_RECORD_BYTES
+                )
+                scl_tags = self._scl_tag_writers[li].read_range(
+                    blk_lo * L4_TAG_RECORD_BYTES, cnt * L4_TAG_RECORD_BYTES
+                )
+                kv_raw = cipher.decrypt_records(
+                    self.partition_id, li, "kv", blk_lo, kv_raw, kv_tags, kv_stride
+                )
+                scl_raw = cipher.decrypt_records(
+                    self.partition_id, li, "scl", blk_lo, scl_raw, scl_tags, scl_stride
+                )
+            kv_parts.append(kv_raw)
+            scl_parts.append(scl_raw)
         return b"".join(kv_parts), b"".join(scl_parts)
 
     def write_hot_state_bundle(self, blob: bytes, sha256_hex: str) -> Tuple[str, str, int]:
         """Write sequential 4 KiB-aligned ``hot_state.bin`` for 1-read cold session open."""
         if self._sealed or self._aborted:
             raise RuntimeError("Cannot write hot_state.bin on closed WriterSession")
+        cipher = self._require_active_cipher()
+        payload = cipher.encrypt_blob(self.partition_id, "hot_state", blob) if cipher is not None else blob
         hot_path = os.path.join(self.partition_dir, "hot_state.bin")
         writer = _AlignedStreamWriter(
             hot_path, self.config.use_direct_io, self.config.file_mode, self._store._bounce_pool
         )
         try:
-            if blob:
-                writer.write(blob)
+            if payload:
+                writer.write(payload)
             writer.flush_pad_and_close()
         except Exception:
             writer.close_no_flush()
             raise
         self._hot_state_path = hot_path
         self._hot_state_sha256 = str(sha256_hex)
-        self._hot_state_bytes = len(blob)
+        self._hot_state_bytes = len(payload)
         return hot_path, self._hot_state_sha256, self._hot_state_bytes
 
     def seal(
@@ -1055,6 +1212,8 @@ class WriterSession:
             )
         delta_blocks = next(iter(counts)) if counts else 0
 
+        cipher = self._require_active_cipher()
+
         # Write per-layer Level-2 Super-Boxes (DC-Box) in O(1) host RAM before closing writers.
         sb_group = int(self.config.sbox_group_size)
         n_sboxes_delta = delta_blocks // sb_group if sb_group > 0 else 0
@@ -1063,12 +1222,23 @@ class WriterSession:
             scl_stride = self.config.scl_block_bytes
             d_idx = self.config.indexer_head_dim
             scl_idx_off = self.config.scl_idx_scale_offset
+            sb_rec_sz = sbox_record_bytes(d_idx)
             # Process up to 256 super-boxes (16,384 blocks) per chunk to keep host RAM bounded.
             chunk_sboxes = 256
             for li in range(self.config.num_full_attn_layers):
                 sbox_path = os.path.join(self.partition_dir, f"{self.file_prefix}{li}.sbox")
                 sb_writer = _AlignedStreamWriter(
                     sbox_path, self.config.use_direct_io, self.config.file_mode, self._store._bounce_pool
+                )
+                sb_tag_writer: Optional[_AlignedStreamWriter] = (
+                    _AlignedStreamWriter(
+                        f"{sbox_path}.tag",
+                        self.config.use_direct_io,
+                        self.config.file_mode,
+                        self._store._bounce_pool,
+                    )
+                    if cipher is not None
+                    else None
                 )
                 try:
                     sb_done = 0
@@ -1082,6 +1252,19 @@ class WriterSession:
                         scl_raw = self._scl_writers[li].read_range(
                             blk_start * scl_stride, blk_n * scl_stride
                         )
+                        if cipher is not None:
+                            idx_tags = self._idx_tag_writers[li].read_range(
+                                blk_start * L4_TAG_RECORD_BYTES, blk_n * L4_TAG_RECORD_BYTES
+                            )
+                            scl_tags = self._scl_tag_writers[li].read_range(
+                                blk_start * L4_TAG_RECORD_BYTES, blk_n * L4_TAG_RECORD_BYTES
+                            )
+                            idx_raw = cipher.decrypt_records(
+                                self.partition_id, li, "idx", blk_start, idx_raw, idx_tags, idx_stride
+                            )
+                            scl_raw = cipher.decrypt_records(
+                                self.partition_id, li, "scl", blk_start, scl_raw, scl_tags, scl_stride
+                            )
                         sb_bytes, built = compute_sound_superboxes_raw(
                             idx_bytes=idx_raw,
                             scl_bytes=scl_raw,
@@ -1095,11 +1278,22 @@ class WriterSession:
                             raise RuntimeError(
                                 f"SuperBox count mismatch on layer {li}: built={built} != expected={sb_n}"
                             )
-                        sb_writer.write(sb_bytes)
+                        if cipher is not None and sb_tag_writer is not None:
+                            sb_ct, sb_tags = cipher.encrypt_records(
+                                self.partition_id, li, "sbox", sb_done, sb_bytes, sb_rec_sz
+                            )
+                            sb_writer.write(sb_ct)
+                            sb_tag_writer.write(sb_tags)
+                        else:
+                            sb_writer.write(sb_bytes)
                         sb_done += sb_n
                     sb_writer.flush_pad_and_close()
+                    if sb_tag_writer is not None:
+                        sb_tag_writer.flush_pad_and_close()
                 except Exception:
                     sb_writer.close_no_flush()
+                    if sb_tag_writer is not None:
+                        sb_tag_writer.close_no_flush()
                     raise
 
         # Capture direct_io_active after flushing tails (in case a late flush triggers Linux fallback).
@@ -1107,6 +1301,10 @@ class WriterSession:
             self._kv_writers[li].flush_pad_and_close()
             self._idx_writers[li].flush_pad_and_close()
             self._scl_writers[li].flush_pad_and_close()
+            if self._encrypt_l4:
+                self._kv_tag_writers[li].flush_pad_and_close()
+                self._idx_tag_writers[li].flush_pad_and_close()
+                self._scl_tag_writers[li].flush_pad_and_close()
         direct_active = self.direct_io_active
 
         merged_added_ranges = dict(self._file_block_ranges)
@@ -1118,6 +1316,8 @@ class WriterSession:
         if file_metadata is not None:
             for path, meta in file_metadata.items():
                 merged_added_meta[str(path)] = dict(meta)
+        if cipher is not None:
+            merged_added_meta[CRYPTO_METADATA_KEY] = cipher.make_metadata()
 
         resolved_ssm = self.ssm_checkpoint_path if ssm_checkpoint_path is None else str(ssm_checkpoint_path)
         layout = self.config.layout_signature()
@@ -1208,7 +1408,14 @@ class WriterSession:
         if self._sealed or self._aborted:
             return
         self._aborted = True
-        for group in (self._kv_writers, self._idx_writers, self._scl_writers):
+        for group in (
+            self._kv_writers,
+            self._idx_writers,
+            self._scl_writers,
+            self._kv_tag_writers,
+            self._idx_tag_writers,
+            self._scl_tag_writers,
+        ):
             for w in group.values():
                 try:
                     w.close_no_flush()
@@ -1235,13 +1442,19 @@ class _SegmentReadFDs:
         seg_dir: str,
         config: HKVCudaL4Config,
         sbox_group_size: int = 0,
+        encrypted: bool = False,
     ) -> None:
         self.segment = segment
         self.seg_dir = seg_dir
+        self.encrypted = bool(encrypted)
         self.kv_fds: Dict[int, int] = {}
         self.idx_fds: Dict[int, int] = {}
         self.scl_fds: Dict[int, int] = {}
         self.sbox_fds: Dict[int, int] = {}
+        self.kv_tag_fds: Dict[int, int] = {}
+        self.idx_tag_fds: Dict[int, int] = {}
+        self.scl_tag_fds: Dict[int, int] = {}
+        self.sbox_tag_fds: Dict[int, int] = {}
         self.sbox_group_size: int = max(0, int(sbox_group_size))
         self.num_sboxes: int = (
             segment.num_blocks // self.sbox_group_size if self.sbox_group_size > 0 else 0
@@ -1253,18 +1466,24 @@ class _SegmentReadFDs:
         exp_kv_size = segment.num_blocks * config.kv_block_bytes
         exp_idx_size = ceil_4096(segment.num_blocks * config.idx_block_bytes)
         exp_scl_size = ceil_4096(segment.num_blocks * config.scl_block_bytes)
+        exp_blk_tag_size = (
+            ceil_4096(segment.num_blocks * L4_TAG_RECORD_BYTES) if segment.num_blocks > 0 else 0
+        )
         exp_sbox_size = (
             ceil_4096(self.num_sboxes * sbox_record_bytes(config.indexer_head_dim))
             if self.num_sboxes > 0
             else 0
         )
+        exp_sbox_tag_size = (
+            ceil_4096(self.num_sboxes * L4_TAG_RECORD_BYTES) if self.num_sboxes > 0 else 0
+        )
 
         try:
             for li in range(config.num_full_attn_layers):
-                for kind, target_map, exp_size in (
-                    ("kv", self.kv_fds, exp_kv_size),
-                    ("idx", self.idx_fds, exp_idx_size),
-                    ("scl", self.scl_fds, exp_scl_size),
+                for kind, target_map, tag_map, exp_size in (
+                    ("kv", self.kv_fds, self.kv_tag_fds, exp_kv_size),
+                    ("idx", self.idx_fds, self.idx_tag_fds, exp_idx_size),
+                    ("scl", self.scl_fds, self.scl_tag_fds, exp_scl_size),
                 ):
                     fpath = os.path.join(seg_dir, f"{segment.file_prefix}{li}.{kind}")
                     if not os.path.isfile(fpath):
@@ -1285,6 +1504,28 @@ class _SegmentReadFDs:
                     self.direct_io_active = self.direct_io_active and active
                     self.disk_bytes += st_size
 
+                    if self.encrypted:
+                        tpath = f"{fpath}.tag"
+                        if not os.path.isfile(tpath):
+                            raise L4IntegrityError(
+                                f"Missing companion GCM tag file {tpath!r} for encrypted partition {segment.partition_id}"
+                            )
+                        t_size = os.path.getsize(tpath)
+                        if t_size < exp_blk_tag_size:
+                            raise L4IntegrityError(
+                                f"Truncated companion tag file {tpath!r}: size={t_size} < expected={exp_blk_tag_size}"
+                            )
+                        if segment.num_blocks > 0 and (t_size % DIRECT_IO_ALIGNMENT != 0):
+                            raise L4IntegrityError(
+                                f"Unaligned companion tag file {tpath!r}: size={t_size} not multiple of 4096"
+                            )
+                        tfd, t_active = _open_file_direct(
+                            tpath, writable=False, use_direct_io=config.use_direct_io
+                        )
+                        tag_map[li] = tfd
+                        self.direct_io_active = self.direct_io_active and t_active
+                        self.disk_bytes += t_size
+
                 if self.num_sboxes > 0:
                     sb_path = os.path.join(seg_dir, f"{segment.file_prefix}{li}.sbox")
                     if os.path.isfile(sb_path):
@@ -1299,6 +1540,23 @@ class _SegmentReadFDs:
                         self.sbox_fds[li] = fd
                         self.direct_io_active = self.direct_io_active and active
                         self.disk_bytes += st_size
+                        if self.encrypted:
+                            sb_tpath = f"{sb_path}.tag"
+                            if not os.path.isfile(sb_tpath):
+                                raise L4IntegrityError(
+                                    f"Missing companion sbox tag file {sb_tpath!r} for encrypted partition {segment.partition_id}"
+                                )
+                            sb_tsize = os.path.getsize(sb_tpath)
+                            if sb_tsize < exp_sbox_tag_size:
+                                raise L4IntegrityError(
+                                    f"Truncated sbox tag file {sb_tpath!r}: size={sb_tsize} < expected={exp_sbox_tag_size}"
+                                )
+                            tfd, t_active = _open_file_direct(
+                                sb_tpath, writable=False, use_direct_io=config.use_direct_io
+                            )
+                            self.sbox_tag_fds[li] = tfd
+                            self.direct_io_active = self.direct_io_active and t_active
+                            self.disk_bytes += sb_tsize
         except Exception:
             self.close()
             raise
@@ -1311,7 +1569,16 @@ class _SegmentReadFDs:
         if self._closed:
             return
         self._closed = True
-        for group in (self.kv_fds, self.idx_fds, self.scl_fds, self.sbox_fds):
+        for group in (
+            self.kv_fds,
+            self.idx_fds,
+            self.scl_fds,
+            self.sbox_fds,
+            self.kv_tag_fds,
+            self.idx_tag_fds,
+            self.scl_tag_fds,
+            self.sbox_tag_fds,
+        ):
             for fd in group.values():
                 try:
                     os.close(fd)
@@ -1347,6 +1614,8 @@ class ReaderHandle:
         self.manifest = manifest
 
         self._segments: List[_SegmentReadFDs] = []
+        self._encrypt_l4: bool = bool(self.config.encrypt_l4)
+        self._session_cipher: Optional[L4SessionCipher] = store.session_cipher
         self._telemetry_lock = threading.Lock()
         self._direct_io_lock = threading.Lock()
         self._nvme_reads_count: int = 0
@@ -1355,6 +1624,9 @@ class ReaderHandle:
         self._lru_hits: int = 0
         self._lru_misses: int = 0
         self._closed = False
+
+        # Verify manifest encryption scheme + session salt + key_check_hex fail-closed.
+        _verify_manifest_crypto(manifest, self._encrypt_l4, self._session_cipher)
 
         # Verify layout compatibility fail-closed.
         expected_layout = self.config.layout_signature()
@@ -1371,7 +1643,9 @@ class ReaderHandle:
         try:
             for seg in manifest.effective_segments():
                 seg_dir = os.path.join(tenant_dir, seg.partition_id)
-                seg_fds = _SegmentReadFDs(seg, seg_dir, self.config, sbox_group_size=sbox_gs)
+                seg_fds = _SegmentReadFDs(
+                    seg, seg_dir, self.config, sbox_group_size=sbox_gs, encrypted=self._encrypt_l4
+                )
                 self._segments.append(seg_fds)
         except Exception:
             self.close()
@@ -1448,6 +1722,60 @@ class ReaderHandle:
             and all(s.has_sbox for s in self._segments)
         )
 
+    @property
+    def is_encrypted(self) -> bool:
+        return self._encrypt_l4
+
+    def _require_active_cipher(self) -> Optional[L4SessionCipher]:
+        if not self._encrypt_l4:
+            return None
+        if self._session_cipher is None:
+            raise L4IntegrityError("Encrypted ReaderHandle is missing its L4SessionCipher.")
+        if self._session_cipher.is_shredded:
+            raise L4ShreddedError("L4SessionCipher has been crypto-shredded.")
+        return self._session_cipher
+
+    def _gather_tag_headers(
+        self,
+        tag_fd_attr: str,
+        layer_idx: int,
+        located: Sequence[Tuple[int, int, int]],
+    ) -> List[bytes]:
+        """Gather 20 B GCM tag headers via deduplicated 4 KiB-aligned O_DIRECT reads (straddle-safe)."""
+        n = len(located)
+        tags: List[bytes] = [b""] * n
+        if n == 0:
+            return tags
+
+        # Bucket by (seg_idx, start_4k_page) — handles 20 B records that straddle 4,096 B page edges!
+        buckets: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+        for out_idx, (_, seg_idx, local_bid) in enumerate(located):
+            tag_off = local_bid * L4_TAG_RECORD_BYTES
+            page_idx = tag_off // DIRECT_IO_ALIGNMENT
+            buckets.setdefault((seg_idx, page_idx), []).append((out_idx, tag_off))
+
+        total_reads = 0
+        total_bytes = 0
+        t0 = time.perf_counter()
+        for (seg_idx, page_idx), targets in buckets.items():
+            fd = getattr(self._segments[seg_idx], tag_fd_attr)[layer_idx]
+            read_off = page_idx * DIRECT_IO_ALIGNMENT
+            max_end = max(off + L4_TAG_RECORD_BYTES for _, off in targets)
+            read_len = ceil_4096(max_end - read_off)
+            with self._store._bounce_pool.acquire(read_len) as buf:
+                got = self._pread_aligned_with_fallback(buf, fd, read_off, read_len)
+                if got < max_end - read_off:
+                    raise L4IntegrityError(
+                        f"Short O_DIRECT read on {tag_fd_attr} offset={read_off}: "
+                        f"got {got} < {max_end - read_off}"
+                    )
+                for out_idx, tag_off in targets:
+                    tags[out_idx] = buf.read_bytes(L4_TAG_RECORD_BYTES, start=tag_off - read_off)
+            total_reads += 1
+            total_bytes += read_len
+        self._record_io(total_reads, total_bytes, (time.perf_counter() - t0) * 1000.0)
+        return tags
+
     def _read_aligned_slice(self, fd: int, byte_offset: int, byte_len: int) -> Tuple[bytes, int]:
         """Read arbitrary ``[byte_offset, byte_offset + byte_len)`` via 4 KiB-aligned O_DIRECT."""
         if byte_len <= 0:
@@ -1465,9 +1793,10 @@ class ReaderHandle:
             return buf.read_bytes(byte_len, start=lead), aligned_len
 
     def read_hot_state_bundle(self) -> Optional[HotStateBundle]:
-        """Read sequential ``hot_state.bin`` in 1 O_DIRECT read and verify SHA-256 fail-closed."""
+        """Read sequential ``hot_state.bin`` in 1 O_DIRECT read and verify SHA-256/GCM fail-closed."""
         if self._closed:
             raise RuntimeError("ReaderHandle is closed")
+        cipher = self._require_active_cipher()
         if not self.has_hot_state_bundle:
             return None
         path = self.manifest.hot_state_path
@@ -1497,6 +1826,8 @@ class ReaderHandle:
                 pass
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self._record_io(1, aligned_len, elapsed_ms)
+        if cipher is not None:
+            raw = cipher.decrypt_blob(self.partition_id, "hot_state", raw)
         return unpack_hot_state_bundle(
             raw,
             expected_sha256=self.manifest.hot_state_sha256,
@@ -1514,6 +1845,7 @@ class ReaderHandle:
         ``(seg_idx, global_start_block, count_blocks)``.
         """
         li = self._validate_open_and_layer(layer_idx)
+        cipher = self._require_active_cipher()
         if not self.has_superboxes:
             return b"", [], []
         rec_sz = sbox_record_bytes(self.config.indexer_head_dim)
@@ -1530,7 +1862,15 @@ class ReaderHandle:
                 logical_len = n_sb * rec_sz
                 t0 = time.perf_counter()
                 raw, aligned_bytes = self._read_aligned_slice(fd, 0, logical_len)
-                self._record_io(1, aligned_bytes, (time.perf_counter() - t0) * 1000.0)
+                reads = 1
+                if cipher is not None:
+                    tag_raw, tag_aligned = self._read_aligned_slice(
+                        seg_fds.sbox_tag_fds[li], 0, n_sb * L4_TAG_RECORD_BYTES
+                    )
+                    aligned_bytes += tag_aligned
+                    reads += 1
+                    raw = cipher.decrypt_records(seg.partition_id, li, "sbox", 0, raw, tag_raw, rec_sz)
+                self._record_io(reads, aligned_bytes, (time.perf_counter() - t0) * 1000.0)
                 sb_parts.append(raw)
                 for sb_i in range(n_sb):
                     sbox_spans.append((seg_idx, seg.start_block + sb_i * gs, gs))
@@ -1548,6 +1888,7 @@ class ReaderHandle:
     ) -> Iterator[Tuple[int, int, bytes, bytes]]:
         """Read coalesced ``(seg_idx, global_start, count)`` `.idx`/`.scl` spans via O_DIRECT."""
         li = self._validate_open_and_layer(layer_idx)
+        cipher = self._require_active_cipher()
         if not spans:
             return
         ordered = sorted(spans, key=lambda x: (x[0], x[1]))
@@ -1587,7 +1928,24 @@ class ReaderHandle:
             scl_raw, scl_aligned = self._read_aligned_slice(
                 seg_fds.scl_fds[li], local_start * scl_stride, count * scl_stride
             )
-            self._record_io(2, idx_aligned + scl_aligned, (time.perf_counter() - t0) * 1000.0)
+            reads = 2
+            total_aligned = idx_aligned + scl_aligned
+            if cipher is not None:
+                idx_tags, it_aligned = self._read_aligned_slice(
+                    seg_fds.idx_tag_fds[li], local_start * L4_TAG_RECORD_BYTES, count * L4_TAG_RECORD_BYTES
+                )
+                scl_tags, st_aligned = self._read_aligned_slice(
+                    seg_fds.scl_tag_fds[li], local_start * L4_TAG_RECORD_BYTES, count * L4_TAG_RECORD_BYTES
+                )
+                reads += 2
+                total_aligned += it_aligned + st_aligned
+                idx_raw = cipher.decrypt_records(
+                    seg_fds.segment.partition_id, li, "idx", local_start, idx_raw, idx_tags, idx_stride
+                )
+                scl_raw = cipher.decrypt_records(
+                    seg_fds.segment.partition_id, li, "scl", local_start, scl_raw, scl_tags, scl_stride
+                )
+            self._record_io(reads, total_aligned, (time.perf_counter() - t0) * 1000.0)
             yield g_start, count, idx_raw, scl_raw
 
     def stream_index_keys_for_ranges(
@@ -1674,7 +2032,16 @@ class ReaderHandle:
         """Strip Linux ``O_DIRECT`` from all open segment fds (caller holds ``_direct_io_lock``)."""
         for seg_fds in self._segments:
             seg_fds.direct_io_active = False
-            for group in (seg_fds.kv_fds, seg_fds.idx_fds, seg_fds.scl_fds, seg_fds.sbox_fds):
+            for group in (
+                seg_fds.kv_fds,
+                seg_fds.idx_fds,
+                seg_fds.scl_fds,
+                seg_fds.sbox_fds,
+                seg_fds.kv_tag_fds,
+                seg_fds.idx_tag_fds,
+                seg_fds.scl_tag_fds,
+                seg_fds.sbox_tag_fds,
+            ):
                 for seg_fd in group.values():
                     try:
                         _disable_linux_o_direct(seg_fd)
@@ -1710,6 +2077,7 @@ class ReaderHandle:
 
     def _maybe_load_layer_lru(self, layer_idx: int) -> Optional[Tuple[bytes, bytes]]:
         """Return cached full-layer ``(idx_bytes, scl_bytes)`` if LRU enabled."""
+        self._require_active_cipher()
         if self.config.idx_host_lru_bytes <= 0:
             return None
         cached = self._store._index_lru.get(self.partition_id, layer_idx)
@@ -1745,6 +2113,7 @@ class ReaderHandle:
         chunk_blocks: int,
     ) -> Iterator[Tuple[int, int, bytes, bytes]]:
         """Stream ``.idx`` and ``.scl`` from NVMe in strictly 4 KiB-aligned O(1)-RAM chunks."""
+        cipher = self._require_active_cipher()
         cfg = self.config
         idx_stride = cfg.idx_block_bytes
         scl_stride = cfg.scl_block_bytes
@@ -1790,8 +2159,30 @@ class ReaderHandle:
                         )
                     scl_raw = scl_buf.read_bytes(scl_logical)
 
+                reads = 2
+                total_aligned = idx_aligned + scl_aligned
+                if cipher is not None:
+                    idx_tags, it_aligned = self._read_aligned_slice(
+                        seg_fds.idx_tag_fds[layer_idx],
+                        local_start * L4_TAG_RECORD_BYTES,
+                        n * L4_TAG_RECORD_BYTES,
+                    )
+                    scl_tags, st_aligned = self._read_aligned_slice(
+                        seg_fds.scl_tag_fds[layer_idx],
+                        local_start * L4_TAG_RECORD_BYTES,
+                        n * L4_TAG_RECORD_BYTES,
+                    )
+                    reads += 2
+                    total_aligned += it_aligned + st_aligned
+                    idx_raw = cipher.decrypt_records(
+                        seg.partition_id, layer_idx, "idx", local_start, idx_raw, idx_tags, idx_stride
+                    )
+                    scl_raw = cipher.decrypt_records(
+                        seg.partition_id, layer_idx, "scl", local_start, scl_raw, scl_tags, scl_stride
+                    )
+
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                self._record_io(2, idx_aligned + scl_aligned, elapsed_ms)
+                self._record_io(reads, total_aligned, elapsed_ms)
 
                 yield seg.start_block + local_start, n, idx_raw, scl_raw
                 local_start += n
@@ -1803,6 +2194,7 @@ class ReaderHandle:
     ) -> Iterator[Tuple[int, int, bytes, bytes]]:
         """Pure-stdlib index stream yielding ``(global_start_block, count, idx_bytes, scl_bytes)``."""
         li = self._validate_open_and_layer(layer_idx)
+        self._require_active_cipher()
         c_blks = self.config.idx_stream_chunk_blocks if chunk_blocks is None else max(1, int(chunk_blocks))
 
         lru_hit = self._maybe_load_layer_lru(li)
@@ -1873,6 +2265,7 @@ class ReaderHandle:
         located: Sequence[Tuple[int, int, int]],
     ) -> List[bytes]:
         """Gather per-block ``.scl`` records with deduplicated 4 KiB-aligned ``O_DIRECT`` reads."""
+        cipher = self._require_active_cipher()
         cfg = self.config
         scl_stride = cfg.scl_block_bytes
         n = len(located)
@@ -1931,6 +2324,20 @@ class ReaderHandle:
                 total_bytes += b
             self._record_io(total_reads, total_bytes, (time.perf_counter() - t0) * 1000.0)
 
+        if cipher is not None:
+            scl_tags = self._gather_tag_headers("scl_tag_fds", layer_idx, located)
+            for out_idx, (_, seg_idx, local_bid) in enumerate(located):
+                seg_pid = self._segments[seg_idx].segment.partition_id
+                results[out_idx] = cipher.decrypt_record(
+                    seg_pid,
+                    layer_idx,
+                    "scl",
+                    local_bid,
+                    results[out_idx],
+                    scl_tags[out_idx],
+                    expected_len=scl_stride,
+                )
+
         return results
 
     def gather_blocks_raw(
@@ -1940,6 +2347,7 @@ class ReaderHandle:
     ) -> Tuple[bytes, bytes]:
         """Pure-stdlib concurrent ``QD=io_workers`` gather returning ``(kv_bytes, scl_bytes)``."""
         li = self._validate_open_and_layer(layer_idx)
+        cipher = self._require_active_cipher()
         n = len(block_ids)
         if n == 0:
             return b"", b""
@@ -1950,12 +2358,17 @@ class ReaderHandle:
             seg_idx, local_bid = self._locate_block(bid)
             located.append((bid, seg_idx, local_bid))
 
+        kv_tags: Optional[List[bytes]] = (
+            self._gather_tag_headers("kv_tag_fds", li, located) if cipher is not None else None
+        )
+
         kv_stride = self.config.kv_block_bytes
         kv_results: List[bytes] = [b""] * n
 
         def _read_kv_block(task: Tuple[int, int, int]) -> Tuple[int, int]:
             out_idx, seg_idx, local_bid = task
-            fd = self._segments[seg_idx].kv_fds[li]
+            seg_fds = self._segments[seg_idx]
+            fd = seg_fds.kv_fds[li]
             offset = local_bid * kv_stride
             with self._store._bounce_pool.acquire(kv_stride) as buf:
                 got = self._pread_aligned_with_fallback(buf, fd, offset, kv_stride)
@@ -1963,7 +2376,18 @@ class ReaderHandle:
                     raise PartitionTamperError(
                         f"Short O_DIRECT read on .kv block={local_bid}: got {got} < {kv_stride}"
                     )
-                kv_results[out_idx] = buf.read_bytes(kv_stride)
+                raw_blk = buf.read_bytes(kv_stride)
+            if cipher is not None and kv_tags is not None:
+                raw_blk = cipher.decrypt_record(
+                    seg_fds.segment.partition_id,
+                    li,
+                    "kv",
+                    local_bid,
+                    raw_blk,
+                    kv_tags[out_idx],
+                    expected_len=kv_stride,
+                )
+            kv_results[out_idx] = raw_blk
             return 1, kv_stride
 
         t0 = time.perf_counter()
@@ -1998,6 +2422,7 @@ class ReaderHandle:
         import torch  # Lazy import so pure-stdlib tests work without PyTorch.
 
         li = self._validate_open_and_layer(layer_idx)
+        cipher = self._require_active_cipher()
         cfg = self.config
         g, b, d = cfg.num_kv_heads, cfg.block_size, cfg.head_dim
         n = len(block_ids)
@@ -2020,6 +2445,10 @@ class ReaderHandle:
             seg_idx, local_bid = self._locate_block(bid)
             located.append((bid, seg_idx, local_bid))
 
+        kv_tags: Optional[List[bytes]] = (
+            self._gather_tag_headers("kv_tag_fds", li, located) if cipher is not None else None
+        )
+
         use_pin = bool(is_cuda and cfg.pin_bounce_memory and torch.cuda.is_available())
         k_host = torch.empty((n, g, b, d), dtype=torch.int8, device="cpu", pin_memory=use_pin)
         v_host = torch.empty((n, g, b, d), dtype=torch.int8, device="cpu", pin_memory=use_pin)
@@ -2033,7 +2462,8 @@ class ReaderHandle:
 
         def _read_kv_into_host(task: Tuple[int, int, int]) -> None:
             out_idx, seg_idx, local_bid = task
-            fd = self._segments[seg_idx].kv_fds[li]
+            seg_fds = self._segments[seg_idx]
+            fd = seg_fds.kv_fds[li]
             offset = local_bid * kv_stride
             with self._store._bounce_pool.acquire(kv_stride) as buf:
                 got = self._pread_aligned_with_fallback(buf, fd, offset, kv_stride)
@@ -2041,9 +2471,22 @@ class ReaderHandle:
                     raise PartitionTamperError(
                         f"Short O_DIRECT read on .kv block={local_bid}: got {got} < {kv_stride}"
                     )
-                # Each worker writes to a strictly disjoint row in k_host / v_host.
-                buf.copy_to_ptr(k_base_ptr + out_idx * half_kv, half_kv, src_offset=0)
-                buf.copy_to_ptr(v_base_ptr + out_idx * half_kv, half_kv, src_offset=half_kv)
+                if cipher is not None and kv_tags is not None:
+                    pt = cipher.decrypt_record(
+                        seg_fds.segment.partition_id,
+                        li,
+                        "kv",
+                        local_bid,
+                        buf.read_bytes(kv_stride),
+                        kv_tags[out_idx],
+                        expected_len=kv_stride,
+                    )
+                    ctypes.memmove(k_base_ptr + out_idx * half_kv, pt, half_kv)
+                    ctypes.memmove(v_base_ptr + out_idx * half_kv, pt[half_kv : 2 * half_kv], half_kv)
+                else:
+                    # Each worker writes to a strictly disjoint row in k_host / v_host.
+                    buf.copy_to_ptr(k_base_ptr + out_idx * half_kv, half_kv, src_offset=0)
+                    buf.copy_to_ptr(v_base_ptr + out_idx * half_kv, half_kv, src_offset=half_kv)
 
         t0 = time.perf_counter()
         tasks = [(out_idx, seg_idx, local_bid) for out_idx, (_, seg_idx, local_bid) in enumerate(located)]
@@ -2116,8 +2559,32 @@ class NVMeL4BlockStore:
         self,
         config: HKVCudaL4Config,
         root_dir: Optional[str] = None,
+        session_cipher: Optional[L4SessionCipher] = None,
     ) -> None:
         self.config = config
+        if config.encrypt_l4:
+            if session_cipher is None:
+                raise ValueError(
+                    "HKVCudaL4Config.encrypt_l4=True requires a non-None L4SessionCipher."
+                )
+            if not isinstance(session_cipher, L4SessionCipher):
+                raise TypeError(
+                    f"session_cipher must be an L4SessionCipher, got {type(session_cipher).__name__}"
+                )
+            if session_cipher.is_shredded:
+                raise L4ShreddedError(
+                    "Cannot initialize NVMeL4BlockStore with a crypto-shredded L4SessionCipher."
+                )
+            session_cipher.retain()
+            self._session_cipher: Optional[L4SessionCipher] = session_cipher
+        else:
+            if session_cipher is not None:
+                raise ValueError(
+                    "session_cipher provided while config.encrypt_l4=False; "
+                    "set encrypt_l4=True to enable AES-256-GCM L4 encryption."
+                )
+            self._session_cipher = None
+
         self.root_dir = os.path.abspath(root_dir if root_dir is not None else config.nvme_root)
         self._tenants_dir = os.path.join(self.root_dir, "tenants")
         _mkdir_secure(self.root_dir, mode=config.dir_mode)
@@ -2133,6 +2600,11 @@ class NVMeL4BlockStore:
         )
         self._index_lru = _IndexLRUCache(max_bytes=config.idx_host_lru_bytes)
         self._closed = False
+
+    @property
+    def session_cipher(self) -> Optional[L4SessionCipher]:
+        """Active per-session ``L4SessionCipher`` when ``config.encrypt_l4=True``, else ``None``."""
+        return self._session_cipher
 
     @property
     def host_ram_index_bytes(self) -> int:
@@ -2194,6 +2666,7 @@ class NVMeL4BlockStore:
             raise RuntimeError("NVMeL4BlockStore is closed")
         parent_manifest = parent.manifest if isinstance(parent, PartitionHandle) else parent
         verify_manifest(parent_manifest, self.config.hmac_secret)
+        _verify_manifest_crypto(parent_manifest, self.config.encrypt_l4, self._session_cipher)
 
         plan = prepare_diff_commit(
             parent_manifest=parent_manifest,
@@ -2291,6 +2764,10 @@ class NVMeL4BlockStore:
         self._executor.shutdown(wait=True)
         self._index_lru.clear()
         self._bounce_pool.close()
+        if self._session_cipher is not None:
+            sc = self._session_cipher
+            self._session_cipher = None
+            sc.release()
 
     def __enter__(self) -> "NVMeL4BlockStore":
         return self

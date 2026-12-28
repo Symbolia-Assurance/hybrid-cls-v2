@@ -1,4 +1,4 @@
-# Constant-VRAM NVMe L4 KV-Cache Engine
+# HKV-CUDA-L4 + Hybrid CLS-v2: Constant-VRAM NVMe L4 KV-Cache Engine
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
@@ -13,12 +13,12 @@ It builds on the NVMe L4 paging architecture pioneered in Ash Hart's MIT-license
 
 ## How It Works
 
-Think of the architecture as a simple, lossless 4-tier office: **VRAM is the desk, NVMe L4 is the filing cabinet, and an optional content-addressed blob store is the administration room**:
+Think of the architecture as a simple, lossless 4-tier office — **VRAM is the desk, NVMe L4 is the filing cabinet, an optional cold DB is the back room, and post-training just accelerates pulling the right pages onto the desk**:
 
-- **The Desk (VRAM - `~109 MiB` flat active state):** Holds only what the model needs *right now* — the running linear summary (`SSM`), hot-pinned high-salience lines, the recent tail, and the exact pages pulled for the current query. Idle repos take **`0 B`** of GPU memory.
-- **The Filing Cabinet (NVMe L4 - `O_DIRECT`, `0 B` host RAM):** Stores exact `int8` pages of the codebase on local SSD, indexed by Qwen4's native `QSAIndexer` + Level-2 `DC-Box` Super-Boxes. Edits use Git-style `update_diff()`. Old file pages are masked to `-inf` and only the changed files are appended (up to `116×` faster, `0%` stale ghosting).
-- **The Administration Room (Optional Cold Blob Store):** High-entropy noise (base64 images, hex dumps, minified bundles) is shed upfront into a compact `# L<line>: [noise_shed:... sha256=...]` pointer. Storing those raw bytes in a content-addressed cold store lets a tool call pull them back on demand if a query ever genuinely needs them.
-- **The Neocortex (Optional Post-Training Bandwidth Accelerator):** Rather than asking lossy fast weights to *replace* the filing cabinet, post-training accelerates moving the right pages onto the desk by sharpening `QSAIndexer` (`top_k: 512 → 64–128`) and distilling recurring repo conventions into a tiny fast-weight residual to cut NVMe transfer bandwidth **4×–8×**. Crucially, the system stays **fail-closed**: whenever a query needs more exact context (or a tamper/confidence boundary trips), it escalates cleanly to a wider NVMe page fetch, cold-blob lookup, or exact full-KV attention rather than guessing.
+- **The Desk (VRAM — `~109 MiB` flat active state):** Holds only what the model needs *right now* — the running linear summary (`SSM`), hot-pinned high-salience lines, the recent tail, and the active pages pulled for the current query (plus an optional bounded shared page cache across concurrent requests). Idle repos take **`0 B`** of GPU memory.
+- **The Filing Cabinet (NVMe L4 — `O_DIRECT`, `0 B` host RAM):** Stores exact `int8` pages of the codebase on local SSD, indexed by Qwen4's native `QSAIndexer` + Level-2 `DC-Box` Super-Boxes. Edits use Git-style `update_diff()` — old file pages are masked to `-inf` and only the changed files are appended (up to `116×` faster, `0%` stale ghosting).
+- **The Back Room (Optional Cold DB):** High-entropy noise (base64 blobs, hex walls, minified bundles) is shed upfront into a compact `# L<line>: [noise_shed:... sha256=...]` pointer. Storing those raw bytes in a content-addressed cold store avoids the `~2,700×` text-to-KV expansion while still letting a tool call pull the exact bytes back on demand — zero information lost.
+- **The Neocortex (Optional Post-Training & Prefetch Accelerator):** Rather than asking lossy fast weights to *replace* the filing cabinet, post-training freezes the base model and trains only a tiny `~0.03%` projection to pull the right pages onto the desk earlier (3-layer-ahead async NVMe prefetch + local GPU page reselection) and sharper (`top_k: 512 → 64–128` plus optional `<= 16 MiB` fast-weight residual to cut NVMe transfer `4×–8×`). Crucially, the engine stays **fail-closed**: whenever lookahead misses a must-have block or a dense query needs more context, it falls back cleanly to exact synchronous `O_DIRECT` fetch, adaptive tail-mass widening (`64 → 128 → 256 → 512`), or a back-room cold lookup rather than guessing.
 
 Stock `Qwen4-35B-A3B` has 30 constant-memory linear layers (Gated DeltaNet) and 10 full-attention layers equipped with a built-in `QSAIndexer` (top `512` 4-token blocks per query). `hkv_cuda_l4` wraps only those 10 full-attention layers in four parts:
 
@@ -83,6 +83,18 @@ Modifies 2 buried files (`src/auth/policy.py`: `80 → 95`, `Cargo.lock`: `rsa �
 Four concurrent threads query two distinct tenant partitions over shared `O_RDONLY | O_DIRECT` `ReaderHandle`s:
 - `io_errors = 0`, `cross_tenant_bleeds = 0`, **`logit_cosine = 1.000000`** (`max_abs_diff = 0.0` vs. sequential ground truth across all 4 workers).
 - Wrong HMAC key raises `PartitionTamperError` and fails closed (`verdict = "NOT_ESTABLISHED"`).
+
+### 5. `v1.2.0` Production Serving, Encryption & Speculative Decoding Additions
+
+Built and adversarially verified (`92` tests in `tests/`, `scripts/verify_receipts.py` checking `73/73` README cells automatically in CI):
+
+- **Live 48 GB NVIDIA L40S `v1.2.0` CUDA + Triton 3.9.0 verification ([`benchmarks/results/l40s_hkv_cuda_v120_results.json`](benchmarks/results/l40s_hkv_cuda_v120_results.json)):** Full `tests/test_*.py` suite (`92` tests: `86` executed on CUDA/Triton 3.9.0 + `6` local-README-only skipped) passed in `99.97 s` alongside the live 35B `Qwen4-35B-A3B` 4-suite `O_DIRECT` benchmark: `hot_state.bin` single-read open cut cold session-open NVMe reads **`1,460–1,480 → 1`** (`124.9 → 44.8 ms` at 33k, `127.8 → 72.6 ms` at 133k) while preserving bit-exact `100%` token parity, flat `108.92–109.66 MiB` active GPU VRAM (`0 B` host RAM), `0` tombstoned blocks selected, `0` cross-tenant bleeds, and `0` false holds.
+- **vLLM v1 continuous multi-tenant batching (`vllm_v1_connector.py`):** `HKVvLLMConnector` (`KVConnectorBase_V1`) + atomic HMAC-isolated `HKVSessionRegistry` (`sparse_demand` 16–32× concurrent multi-tenant batching, `paged_restore` prefix-immutable scatter, `indexer_patch_sha256` isolation, single-tenant tamper containment, and `speculative_unverified=True` write refusal).
+- **3-layer-ahead async NVMe prefetch + shared GPU page cache + adaptive widening (`async_prefetch.py`, `shared_page_cache.py`):** MFlashKV-inspired `L - 3 → L` (`0→3, 4→7, …, 36→39`) background `O_DIRECT` prefetch overlapped behind 3 DeltaNet + MoE layers, HMAC-keyed `(partition_id, layer_idx, block_id)` LRU GPU page cache, exact local GPU reselection with fail-closed sync fallback, and zero-retraining adaptive tail-mass widening (`64 → 128 → 256 → 512`).
+- **Live 35B `Qwen4-35B-A3B` Stage 1.5 Lookahead receipt ([`benchmarks/results/l40s_hkv_bw_v120_train_receipt.json`](benchmarks/results/l40s_hkv_bw_v120_train_receipt.json)):** On a single 48 GB L40S (`O_DIRECT=True`), frozen unmodified 35B `Qwen4-35B-A3B` already achieves **`KL = 0.0498`** at `top_k = 64` (`8×` less NVMe transfer), and training only the `0.054%` (`20.97 MiB` fp16) 3-layer-ahead lookahead projection for `13.0 s` (`24` steps, `0` base grads, `0` tombstone leaks) cuts loss **`4.496 → 1.498`**, lifts `Recall@128` **`76.90% → 81.30%`**, and lifts critical witness block coverage **`53.44% → 99.53%`** (`100.0%` steps 23–24).
+- **Per-session AES-256-GCM AEAD + instant crypto-shredding & staggered decode refresh (`crypto.py`, `nvme_store.py`):** HorizonKV v0.3.0-inspired hardware AES-256-GCM (NIST SP 800-38D verified via `cryptography` or zero-dep OpenSSL `libcrypto`), HKDF-SHA256 per-`(partition_id, layer_idx, kind)` subkeys, split `.tag` layout keeping `0%` `.kv` `O_DIRECT` bloat (`0.49%` logical tag overhead), `< 1 µs` key-zeroization crypto-shredding, and `<= 1` layer/step staggered decode refresh.
+- **DFlash 2 block-8 parallel speculative decoding (`speculative_dflash.py`, `benchmarks/bench_dflash2_speculative.py`):** Apache-2.0 DFlash 2 (`block_size=8`, `target_layer_ids=(19, 23, 27, 31, 35)`) bit-exact lossless verification + exact Hybrid DeltaNet SSM & `QueryDeltaCache` rollback (zero ghost state on partial rejection) + vLLM v1 `hc_mix` config helper.
+- **Fused Triton Split-K INT8 GQA FlashDecode & automated receipt verification (`triton_dequant.py`, `scripts/verify_receipts.py`):** Single-pass SRAM int8 KV dequant + online fp32 GQA FlashDecode with `-inf` tombstone masking, plus cell-by-cell README receipt checking in CI.
 
 ---
 
@@ -163,7 +175,9 @@ child = engine.update_diff(
 
 ## Raw Receipts & Docs
 
-- [`benchmarks/results/l40s_hkv_cuda_v100_results.json`](benchmarks/results/l40s_hkv_cuda_v100_results.json) — `v1.0.0` live 48 GB L40S `Qwen4-35B-A3B` 4-suite `O_DIRECT` NVMe receipt
+- [`benchmarks/results/l40s_hkv_cuda_v100_results.json`](benchmarks/results/l40s_hkv_cuda_v100_results.json) — `v1.0.0` live 48 GB L40S `Qwen4-35B-A3B` 4-suite `O_DIRECT` NVMe receipt (verified cell-by-cell by `scripts/verify_receipts.py`)
+- [`benchmarks/results/l40s_hkv_cuda_v120_results.json`](benchmarks/results/l40s_hkv_cuda_v120_results.json) — `v1.2.0` live 48 GB L40S `Qwen4-35B-A3B` CUDA + Triton 3.9.0 4-suite `O_DIRECT` NVMe receipt (`hot_state.bin` `1,480 → 1` read open)
+- [`benchmarks/results/l40s_hkv_bw_v120_train_receipt.json`](benchmarks/results/l40s_hkv_bw_v120_train_receipt.json) — `v1.2.0` live 48 GB L40S `Qwen4-35B-A3B` Stage 1.5 3-layer-ahead lookahead & bandwidth training receipt
 - [`benchmarks/results/l40s_low_vram_v061_results.json`](benchmarks/results/l40s_low_vram_v061_results.json) · [`l40s_neocortex_ablation_results.json`](benchmarks/results/l40s_neocortex_ablation_results.json) · [`l40s_pure_intrinsic_results.json`](benchmarks/results/l40s_pure_intrinsic_results.json) — historical `v0.5–v0.6` CLS-v2 receipts
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/PRODUCTION_VALIDATION.md`](docs/PRODUCTION_VALIDATION.md)
 
@@ -171,4 +185,7 @@ child = engine.update_diff(
 
 Released under the **[MIT License](LICENSE)** (`Copyright (c) 2026 Symbolia`).
 
-`hkv_cuda_l4/` builds on the NVMe Direct-I/O L4 block paging, Qwen4 `QSAIndexer` sparse KV layout, Level-2 `DC-Box` Super-Box pruning (Quest ICML 2024 / ArkVale NeurIPS 2024), and sequential hot-state session open pioneered in **[HorizonKV (HKV)](https://github.com/ashhart/HKV)** (`Copyright (c) 2026 Ash Hart`, MIT License).
+`hkv_cuda_l4/` builds on and credits:
+- **[HorizonKV (HKV)](https://github.com/ashhart/HKV)** (`Copyright (c) 2026 Ash Hart`, MIT License) — NVMe Direct-I/O L4 block paging, Qwen4 `QSAIndexer` sparse KV layout, Level-2 `DC-Box` Super-Box pruning (Quest ICML 2024 / ArkVale NeurIPS 2024), 1-read hot-state open, AES-256-GCM AEAD + crypto-shredding, staggered decode refresh, Split-K INT8 GQA FlashDecode, and cell-by-cell `verify_receipts.py`.
+- **MFlashKV** (`saladday1/Qwen4-35B-A3B-MFlashKV`, Apache-2.0 License) — 3-layer-ahead async NVMe prefetch, shared GPU page cache, and exact local GPU page reselection.
+- **DFlash 2** (`RedHatAI/Qwen4-35B-A3B-speculator.dflash2` / `RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0 License) — parallel block-8 speculative decoding over `target_layer_ids=(19, 23, 27, 31, 35)`.

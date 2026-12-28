@@ -44,6 +44,7 @@ from __future__ import annotations
 import copy
 import importlib
 import inspect
+import io
 import math
 import os
 import sys
@@ -57,10 +58,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .async_prefetch import (
+    AsyncLookaheadPrefetcher,
+    LookaheadSchedule,
+    PrefetchTelemetry,
+    build_lookahead_schedule,
+)
 from .compactor import PrePrefillCompactor, apply_pre_prefill_compactor
-from .config import HKVCudaL4Config
+from .config import HKVCudaL4Config, compute_staggered_refresh_phases
+from .crypto import L4_BLOB_MAGIC, L4IntegrityError, L4SessionCipher
 from .diff_manifest import FileBlockManifest, PartitionTamperError
 from .nvme_store import NVMeL4BlockStore, PartitionHandle, ReaderHandle, WriterSession
+from .shared_page_cache import SharedGPUPageCache
 from .superbox import pack_hot_state_bundle, select_superboxes_dc_box_torch
 from .triton_dequant import (
     dequant_kv_blocks_triton,
@@ -496,7 +505,13 @@ class SSMCheckpoint:
             metadata=dict(self.metadata),
         )
 
-    def save(self, path: str, file_mode: int = 0o600) -> int:
+    def save(
+        self,
+        path: str,
+        file_mode: int = 0o600,
+        session_cipher: Optional[L4SessionCipher] = None,
+        partition_id: str = "",
+    ) -> int:
         """Atomically persist SSM checkpoint to NVMe (`tmp + fsync + os.replace`)."""
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
@@ -518,7 +533,13 @@ class SSMCheckpoint:
         tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
         try:
             with open(tmp_path, "wb") as fh:
-                torch.save(payload, fh)
+                if session_cipher is not None:
+                    buf = io.BytesIO()
+                    torch.save(payload, buf)
+                    enc = session_cipher.encrypt_blob(partition_id, "ssm_checkpoint", buf.getvalue())
+                    fh.write(enc)
+                else:
+                    torch.save(payload, fh)
                 fh.flush()
                 os.fsync(fh.fileno())
             try:
@@ -540,17 +561,37 @@ class SSMCheckpoint:
         cls,
         path: str,
         map_location: Union[str, torch.device] = "cpu",
+        session_cipher: Optional[L4SessionCipher] = None,
+        partition_id: str = "",
     ) -> "SSMCheckpoint":
         """Load and validate an `SSMCheckpoint`, raising `PartitionTamperError` on corruption."""
         if not path or not os.path.isfile(path):
             raise PartitionTamperError(f"Missing SSM checkpoint file: {path!r}")
-        try:
+        if session_cipher is not None:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            pt = session_cipher.decrypt_blob(partition_id, "ssm_checkpoint", raw)
             try:
-                data = torch.load(path, map_location=map_location, weights_only=True)
-            except TypeError:
-                data = torch.load(path, map_location=map_location)
-        except Exception as exc:
-            raise PartitionTamperError(f"Corrupt SSM checkpoint at {path!r}: {exc}") from exc
+                try:
+                    data = torch.load(io.BytesIO(pt), map_location=map_location, weights_only=True)
+                except TypeError:
+                    data = torch.load(io.BytesIO(pt), map_location=map_location)
+            except Exception as exc:
+                raise PartitionTamperError(f"Corrupt decrypted SSM checkpoint at {path!r}: {exc}") from exc
+        else:
+            with open(path, "rb") as fh:
+                head = fh.read(len(L4_BLOB_MAGIC))
+            if head == L4_BLOB_MAGIC:
+                raise L4IntegrityError(
+                    f"Encrypted SSM checkpoint at {path!r} opened without an L4SessionCipher."
+                )
+            try:
+                try:
+                    data = torch.load(path, map_location=map_location, weights_only=True)
+                except TypeError:
+                    data = torch.load(path, map_location=map_location)
+            except Exception as exc:
+                raise PartitionTamperError(f"Corrupt SSM checkpoint at {path!r}: {exc}") from exc
 
         if not isinstance(data, dict) or data.get("magic") != _SSM_CHECKPOINT_MAGIC:
             raise PartitionTamperError(f"Invalid SSM checkpoint magic/format at {path!r}")
@@ -787,6 +828,8 @@ def save_ssm_checkpoint(
     linear_layer_indices: Sequence[int],
     seen_tokens: int = 0,
     num_total_layers: int = 0,
+    session_cipher: Optional[L4SessionCipher] = None,
+    partition_id: str = "",
 ) -> SSMCheckpoint:
     """Extract and atomically save linear-attention SSM states to `path`."""
     ckpt = extract_ssm_checkpoint(
@@ -795,16 +838,23 @@ def save_ssm_checkpoint(
         seen_tokens=seen_tokens,
         num_total_layers=num_total_layers,
     )
-    ckpt.save(path)
+    ckpt.save(path, session_cipher=session_cipher, partition_id=partition_id)
     return ckpt
 
 
 def load_ssm_checkpoint(
     path: str,
     map_location: Union[str, torch.device] = "cpu",
+    session_cipher: Optional[L4SessionCipher] = None,
+    partition_id: str = "",
 ) -> SSMCheckpoint:
     """Load and validate a saved `SSMCheckpoint` from `path`."""
-    return SSMCheckpoint.load(path, map_location=map_location)
+    return SSMCheckpoint.load(
+        path,
+        map_location=map_location,
+        session_cipher=session_cipher,
+        partition_id=partition_id,
+    )
 
 
 def _instantiate_layer_state(
@@ -1206,6 +1256,7 @@ class QueryDeltaCache:
         decode_refresh_interval: int,
         device: torch.device,
         owns_reader: bool = False,
+        stagger_decode_refresh: bool = False,
     ) -> None:
         self.reader = reader
         self.ssm_cache = ssm_cache
@@ -1216,6 +1267,16 @@ class QueryDeltaCache:
         self.phase: str = "query_prefill"
         self.decode_step: int = 0
         self.decode_refresh_interval = max(1, int(decode_refresh_interval))
+        self.stagger_decode_refresh: bool = bool(stagger_decode_refresh)
+        self.refresh_phases: Tuple[int, ...] = (
+            compute_staggered_refresh_phases(self.num_full_attn_layers, self.decode_refresh_interval)
+            if self.stagger_decode_refresh
+            else (0,) * self.num_full_attn_layers
+        )
+        self.dec_age: List[int] = [0] * self.num_full_attn_layers
+        self.layer_refresh_counts: List[int] = [0] * self.num_full_attn_layers
+        self.decode_refreshes_per_step: List[int] = []
+        self._current_step_refreshes: int = 0
         self.device = device
         self._owns_reader = bool(owns_reader)
 
@@ -1271,6 +1332,25 @@ class QueryDeltaCache:
     @property
     def resident_block_set(self) -> Set[int]:
         return self.hot_pinned_set | self.rolling_tail_set
+
+    def should_refresh_layer(self, dense_li: int) -> bool:
+        """Return True when full-attention layer ``dense_li`` must refresh its decode working set."""
+        if self.reader.total_blocks <= 0:
+            return False
+        if not self.has_seeded_dec[dense_li]:
+            return True
+        if self.stagger_decode_refresh and self.decode_refresh_interval > 1:
+            return self.dec_age[dense_li] >= self.decode_refresh_interval
+        return (self.decode_step % self.decode_refresh_interval) == 0
+
+    def reset_dec_age_after_refresh(self, dense_li: int, *, was_unprimed: bool) -> None:
+        """Forward-stagger initialization (`-(phase % ri)`) on first unprimed refresh, `0` otherwise."""
+        ri = self.decode_refresh_interval
+        phase = self.refresh_phases[dense_li]
+        if self.stagger_decode_refresh and was_unprimed and phase > 0 and ri > 1:
+            self.dec_age[dense_li] = -(phase % ri)
+        else:
+            self.dec_age[dense_li] = 0
 
     def reset_io_telemetry(self) -> None:
         self.reader.reset_telemetry()
@@ -1801,9 +1881,16 @@ class Qwen4HKVCudaEngine:
         prefill_chunk_size: Optional[int] = None,
         rolling_tail_blocks: Optional[int] = None,
         compute_salience: bool = True,
+        shared_page_cache: Optional[SharedGPUPageCache] = None,
+        lookahead_q_proj: Optional[Any] = None,
+        session_cipher: Optional[L4SessionCipher] = None,
     ) -> None:
         self.config = config
-        self.store = store if store is not None else NVMeL4BlockStore(config)
+        self.store = (
+            store
+            if store is not None
+            else NVMeL4BlockStore(config, session_cipher=session_cipher)
+        )
         self._owns_store = store is None
 
         default_chunk = 2048 if config.head_dim >= 128 else 256
@@ -1822,12 +1909,47 @@ class Qwen4HKVCudaEngine:
         self._hook_lock = threading.RLock()
         self._tls = threading.local()
 
+        # Optional MFlashKV-inspired shared GPU page cache & 3-layer-ahead async prefetcher (opt-in).
+        if shared_page_cache is not None:
+            self.shared_page_cache: Optional[SharedGPUPageCache] = shared_page_cache
+            self._owns_page_cache = False
+        elif config.shared_page_cache_mb > 0:
+            self.shared_page_cache = SharedGPUPageCache(max_bytes=config.shared_page_cache_bytes)
+            self._owns_page_cache = True
+        else:
+            self.shared_page_cache = None
+            self._owns_page_cache = False
+
+        self.lookahead_schedule: Optional[LookaheadSchedule] = None
+        self.prefetcher: Optional[AsyncLookaheadPrefetcher] = None
+        if config.enable_async_prefetch:
+            self.lookahead_schedule = build_lookahead_schedule(
+                config.resolved_full_attn_layer_indices,
+                lookahead_layers=config.prefetch_lookahead_layers,
+            )
+            self.prefetcher = AsyncLookaheadPrefetcher(
+                schedule=self.lookahead_schedule,
+                page_cache=self.shared_page_cache,
+                top_k=config.indexer_topk_blocks,
+                prefetch_candidate_multiplier=config.prefetch_candidate_multiplier,
+                strict_reselect_sync_fallback=config.strict_reselect_sync_fallback,
+                max_workers=min(4, max(1, int(config.io_workers))),
+                lookahead_q_proj=lookahead_q_proj,
+                lookahead_patch_sha256=config.lookahead_patch_sha256,
+            )
+
         # Per-model hook registry keyed by `id(model)`.
         self._attached_models: Dict[int, Dict[str, Any]] = {}
         self._model_forward_locks: Dict[int, threading.RLock] = {}
         self._model_accepts_cache_kw: Dict[type, bool] = {}
         self._last_cache_class: Optional[type] = None
         self.last_diff_stats: Dict[str, Any] = {}
+
+    def prefetch_telemetry(self) -> Optional[PrefetchTelemetry]:
+        """Return ZDR-clean prefetch telemetry when ``enable_async_prefetch=True``."""
+        if self.prefetcher is None:
+            return None
+        return self.prefetcher.telemetry()
 
     @property
     def active_phase(self) -> Optional[str]:
@@ -1892,13 +2014,39 @@ class Qwen4HKVCudaEngine:
                     indexer=adapter,
                 )
 
+            decoder_layers = locate_decoder_layers(model)
+            prefetch_hook_handles: List[Any] = []
+            if self.prefetcher is not None:
+                full_model_indices = tuple(m_li for _, m_li, _ in full_layers)
+                if self.prefetcher.schedule.full_attn_layer_indices != full_model_indices:
+                    self.lookahead_schedule = build_lookahead_schedule(
+                        full_model_indices,
+                        lookahead_layers=self.config.prefetch_lookahead_layers,
+                    )
+                    self.prefetcher.schedule = self.lookahead_schedule
+                sched = self.prefetcher.schedule
+                for trigger_ml, target_mls in sched.trigger_to_targets.items():
+                    if 0 <= trigger_ml < len(decoder_layers):
+                        handle = decoder_layers[trigger_ml].register_forward_pre_hook(
+                            self._make_prefetch_trigger_hook(
+                                trigger_ml=trigger_ml,
+                                target_mls=target_mls,
+                                full_layers=full_layers,
+                                indexers=indexers,
+                                model_to_dense=dict(sched.model_to_dense),
+                            ),
+                            with_kwargs=True,
+                        )
+                        prefetch_hook_handles.append(handle)
+
             entry = {
                 "full_layers": full_layers,
                 "linear_indices": tuple(linear_indices),
                 "orig_forwards": orig_forwards,
                 "indexers": indexers,
                 "model_layer_map": model_layer_map,
-                "num_total_layers": len(locate_decoder_layers(model)),
+                "num_total_layers": len(decoder_layers),
+                "prefetch_hook_handles": prefetch_hook_handles,
             }
             self._attached_models[mid] = entry
             return entry
@@ -1910,10 +2058,131 @@ class Qwen4HKVCudaEngine:
             entry = self._attached_models.pop(mid, None)
             if entry is None:
                 return
+            for handle in entry.get("prefetch_hook_handles", ()):
+                try:
+                    handle.remove()
+                except Exception:
+                    pass
             for dense_li, _, attn_mod in entry["full_layers"]:
                 orig_fwd = entry["orig_forwards"].get(dense_li)
                 if orig_fwd is not None:
                     attn_mod.forward = orig_fwd  # type: ignore[method-assign]
+
+    def _make_prefetch_trigger_hook(
+        self,
+        trigger_ml: int,
+        target_mls: Tuple[int, ...],
+        full_layers: List[Tuple[int, int, nn.Module]],
+        indexers: Dict[int, _QSAIndexerAdapter],
+        model_to_dense: Dict[int, int],
+    ) -> Callable[..., None]:
+        engine = self
+        attn_by_dense = {d_li: mod for d_li, _, mod in full_layers}
+
+        def _pre_hook(module: nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
+            del module
+            prefetcher = engine.prefetcher
+            if prefetcher is None or prefetcher.closed:
+                return
+            ctx: Optional[_ActiveRunContext] = getattr(engine._tls, "ctx", None)
+            if ctx is None or ctx.phase != "decode" or ctx.query_cache is None:
+                return
+            qc = ctx.query_cache
+            if qc.reader.total_blocks <= 0:
+                return
+            hidden_states = args[0] if args else kwargs.get("hidden_states")
+            if not isinstance(hidden_states, torch.Tensor):
+                return
+            pos_emb = kwargs.get("position_embeddings")
+            if pos_emb is None and len(args) >= 2 and isinstance(args[1], tuple) and len(args[1]) == 2:
+                pos_emb = args[1]
+
+            k_prefetch = prefetcher.compute_k_prefetch(engine.config.indexer_topk_blocks)
+            req_id = str(id(qc))
+            for target_ml in target_mls:
+                dense_li = model_to_dense.get(target_ml)
+                if dense_li is None:
+                    continue
+                if not qc.should_refresh_layer(dense_li):
+                    continue
+                indexer = indexers.get(dense_li)
+                attn_mod = attn_by_dense.get(dense_li)
+                if indexer is None or attn_mod is None:
+                    continue
+                try:
+                    hs_in = hidden_states
+                    q_proj_mod = getattr(attn_mod, "q_proj", None)
+                    exp_h_dim = int(getattr(q_proj_mod, "in_features", 0) or 0)
+                    if hs_in.ndim == 4 and exp_h_dim > 0 and int(hs_in.shape[-1]) == exp_h_dim:
+                        hs_in = hs_in.mean(dim=2)
+                    elif hs_in.ndim == 3 and exp_h_dim > 0 and int(hs_in.shape[-1]) != exp_h_dim:
+                        if int(hs_in.shape[-1]) % exp_h_dim == 0:
+                            hs_in = hs_in.reshape(
+                                int(hs_in.shape[0]),
+                                int(hs_in.shape[1]),
+                                int(hs_in.shape[-1]) // exp_h_dim,
+                                exp_h_dim,
+                            ).mean(dim=2)
+                    q_rot_fb: Optional[torch.Tensor] = None
+                    if not prefetcher.has_trained_lookahead:
+                        native_mod = indexer.native_mod
+                        if native_mod is None or not callable(getattr(native_mod, "index_qk_proj", None)):
+                            bsz_h, seq_h, _ = hs_in.shape
+                            hd = int(getattr(attn_mod, "head_dim", engine.config.head_dim))
+                            nh = int(getattr(attn_mod, "num_heads", attn_mod.o_proj.in_features // hd))
+                            qr_raw = attn_mod.q_proj(hs_in)
+                            if int(qr_raw.shape[-1]) == 2 * nh * hd:
+                                q_rot_fb = torch.chunk(qr_raw.view(bsz_h, seq_h, nh, 2 * hd), 2, dim=-1)[0]
+                            else:
+                                q_rot_fb = qr_raw.view(bsz_h, seq_h, nh, hd)
+                            q_norm_fn = getattr(attn_mod, "q_norm", None)
+                            if callable(q_norm_fn):
+                                q_rot_fb = q_norm_fn(q_rot_fb)
+                            q_rot_fb = q_rot_fb.transpose(1, 2)
+                            if pos_emb is not None:
+                                q_rot_fb, _ = _apply_rotary_pos_emb_partial(
+                                    q_rot_fb, q_rot_fb, pos_emb[0], pos_emb[1]
+                                )
+                    q_la, used_trained = prefetcher.project_lookahead_query(
+                        target_ml,
+                        hs_in,
+                        fallback_q_proj=indexer,
+                        position_embeddings=pos_emb,
+                        q_rot=q_rot_fb,
+                    )
+                    q_la_weights = None
+                    if isinstance(q_la, tuple):
+                        q_la, q_la_weights = q_la[0], (q_la[1] if len(q_la) > 1 else None)
+                    if isinstance(q_la, torch.Tensor) and q_la.ndim == 4:
+                        q_la = q_la[0]
+                    cand_ids = engine._score_and_select_blocks(
+                        dense_li=dense_li,
+                        q_idx=q_la,
+                        q_weights=q_la_weights,
+                        query_cache=qc,
+                        k_override=k_prefetch,
+                        record_selection=False,
+                    )
+                    prefetcher.schedule_prefetch(
+                        partition_id=qc.reader.partition_id,
+                        target_layer=target_ml,
+                        candidate_block_ids=cand_ids,
+                        reader=qc.reader,
+                        tombstoned_blocks=qc.reader.manifest.tombstoned_blocks,
+                        resident_block_ids=qc.resident_block_set,
+                        top_k=engine.config.indexer_topk_blocks,
+                        k_prefetch=k_prefetch,
+                        request_id=req_id,
+                        used_trained_lookahead=used_trained,
+                        use_torch_tensors=True,
+                        device=hidden_states.device,
+                        h2d_stream=qc.h2d_stream,
+                    )
+                except Exception:
+                    # Lookahead prefetch is strictly opportunistic; layer L reselects fail-closed.
+                    continue
+
+        return _pre_hook
 
     @contextmanager
     def attached(self, model: nn.Module) -> Iterator[Dict[str, Any]]:
@@ -2108,6 +2377,8 @@ class Qwen4HKVCudaEngine:
         q_idx: torch.Tensor,
         q_weights: Optional[torch.Tensor],
         query_cache: QueryDeltaCache,
+        k_override: Optional[int] = None,
+        record_selection: bool = True,
     ) -> List[int]:
         """QSAIndexer scoring over repo blocks with `-inf` tombstone masking.
 
@@ -2126,7 +2397,19 @@ class Qwen4HKVCudaEngine:
         if live_blocks <= 0:
             return []
 
-        k_select = min(int(self.config.indexer_topk_blocks), live_blocks)
+        adaptive_ladder = tuple(self.config.adaptive_topk_ladder)
+        adaptive_tau = float(self.config.adaptive_tail_mass_threshold)
+        use_adaptive = (
+            k_override is None
+            and len(adaptive_ladder) > 0
+            and adaptive_tau > 0.0
+            and int(q_idx.shape[1]) == 1
+        )
+        if use_adaptive:
+            base_k = max(int(self.config.indexer_topk_blocks), max(adaptive_ladder))
+        else:
+            base_k = int(self.config.indexer_topk_blocks) if k_override is None else max(1, int(k_override))
+        k_select = min(base_k, live_blocks)
         tombstoned = reader.manifest.tombstoned_blocks
 
         use_sbox = (
@@ -2171,11 +2454,28 @@ class Qwen4HKVCudaEngine:
             k_top=k_select,
             invalid_blk_mask=query_cache.invalid_blk_mask,
         )
+        if use_adaptive and top_vals.numel() > 0:
+            finite_mask = torch.isfinite(top_vals[0]) & (top_ids[0] >= 0) & (top_ids[0] < total_blocks)
+            live_vals = top_vals[0][finite_mask].float()
+            if live_vals.numel() > 0:
+                probs = torch.softmax(live_vals - live_vals.max(), dim=-1)
+                cum_probs = torch.cumsum(probs, dim=-1)
+                chosen_k = int(live_vals.numel())
+                for rung in adaptive_ladder:
+                    if rung >= int(live_vals.numel()):
+                        chosen_k = int(live_vals.numel())
+                        break
+                    if float(cum_probs[rung - 1].item()) >= adaptive_tau:
+                        chosen_k = int(rung)
+                        break
+                top_ids = top_ids[:, :chosen_k]
+                top_vals = top_vals[:, :chosen_k]
         valid = torch.isfinite(top_vals) & (top_ids >= 0) & (top_ids < total_blocks)
         raw_ids = [int(b) for b in top_ids[valid].unique().tolist()]
         # Final fail-closed verification: zero tombstoned blocks ever leave this function.
         selected = sorted(b for b in raw_ids if b not in tombstoned)
-        query_cache.last_selected_blocks[dense_li] = selected
+        if record_selection:
+            query_cache.last_selected_blocks[dense_li] = selected
         return selected
 
     @staticmethod
@@ -2506,6 +2806,8 @@ class Qwen4HKVCudaEngine:
                 )
             else:
                 qc.has_seeded_dec[dense_li] = True
+                qc.reset_dec_age_after_refresh(dense_li, was_unprimed=True)
+                qc.dec_age[dense_li] += 1
                 n_q_blks = seq_len // r if prev_delta_len == 0 else 0
                 q_idx, q_weights, q_blk_k = indexer.project_qk(
                     hidden_states,
@@ -2724,13 +3026,13 @@ class Qwen4HKVCudaEngine:
             qc = ctx.query_cache
             assert qc is not None
             r = cfg.block_size
-            should_refresh = (
-                (qc.decode_step % qc.decode_refresh_interval == 0)
-                or (not qc.has_seeded_dec[dense_li] and qc.reader.total_blocks > 0)
-            )
+            was_unprimed = not qc.has_seeded_dec[dense_li]
+            should_refresh = qc.should_refresh_layer(dense_li)
 
             if should_refresh and qc.reader.total_blocks > 0:
                 qc.has_seeded_dec[dense_li] = True
+                qc.layer_refresh_counts[dense_li] += 1
+                qc._current_step_refreshes += 1
                 q_idx, q_weights = indexer.project_q(
                     hidden_states, q, position_embeddings=position_embeddings
                 )
@@ -2758,21 +3060,65 @@ class Qwen4HKVCudaEngine:
                 qc.dec_block_ids[dense_li] = nvme_fetch_ids
 
                 if nvme_fetch_ids:
-                    k_i8, v_i8, k_scales, v_scales = qc.reader.gather_blocks(
-                        dense_li,
-                        nvme_fetch_ids,
-                        device=q.device,
-                        h2d_stream=qc.h2d_stream,
-                    )
-                    _sync_h2d_and_record(qc.h2d_stream, q.device, k_i8, v_i8, k_scales, v_scales)
-                    dec_k, dec_v = dequant_kv_blocks_triton(
-                        k_i8, v_i8, k_scales, v_scales, out_dtype=q.dtype
-                    )
-                    qc.dec_k[dense_li] = dec_k
-                    qc.dec_v[dense_li] = dec_v
+                    if self.prefetcher is not None and not self.prefetcher.closed:
+                        target_ml = self.prefetcher.schedule.dense_to_model[dense_li]
+                        exact_rank = {
+                            b: float(len(nvme_fetch_ids) - idx)
+                            for idx, b in enumerate(nvme_fetch_ids)
+                        }
+                        res = self.prefetcher.reselect_local(
+                            partition_id=qc.reader.partition_id,
+                            target_layer=target_ml,
+                            exact_scores=exact_rank,
+                            top_k=len(nvme_fetch_ids),
+                            reader=qc.reader,
+                            tombstoned_blocks=qc.reader.manifest.tombstoned_blocks,
+                            request_id=str(id(qc)),
+                            use_torch_tensors=True,
+                            device=q.device,
+                            h2d_stream=qc.h2d_stream,
+                        )
+                        if res.selected_block_ids:
+                            ordered_pages = [res.pages[b] for b in res.selected_block_ids]
+                            k_i8 = torch.cat([p[0] for p in ordered_pages], dim=0)
+                            v_i8 = torch.cat([p[1] for p in ordered_pages], dim=0)
+                            k_scales = torch.cat([p[2] for p in ordered_pages], dim=0)
+                            v_scales = torch.cat([p[3] for p in ordered_pages], dim=0)
+                            dec_k, dec_v = dequant_kv_blocks_triton(
+                                k_i8, v_i8, k_scales, v_scales, out_dtype=q.dtype
+                            )
+                            qc.dec_block_ids[dense_li] = list(res.selected_block_ids)
+                            qc.dec_k[dense_li] = dec_k
+                            qc.dec_v[dense_li] = dec_v
+                        else:
+                            qc.dec_k[dense_li] = None
+                            qc.dec_v[dense_li] = None
+                    else:
+                        k_i8, v_i8, k_scales, v_scales = qc.reader.gather_blocks(
+                            dense_li,
+                            nvme_fetch_ids,
+                            device=q.device,
+                            h2d_stream=qc.h2d_stream,
+                        )
+                        _sync_h2d_and_record(qc.h2d_stream, q.device, k_i8, v_i8, k_scales, v_scales)
+                        dec_k, dec_v = dequant_kv_blocks_triton(
+                            k_i8, v_i8, k_scales, v_scales, out_dtype=q.dtype
+                        )
+                        qc.dec_k[dense_li] = dec_k
+                        qc.dec_v[dense_li] = dec_v
                 else:
+                    if self.prefetcher is not None and not self.prefetcher.closed:
+                        self.prefetcher.cancel_inflight(
+                            partition_id=qc.reader.partition_id,
+                            request_id=str(id(qc)),
+                            target_layer=self.prefetcher.schedule.dense_to_model[dense_li],
+                        )
                     qc.dec_k[dense_li] = None
                     qc.dec_v[dense_li] = None
+                qc.reset_dec_age_after_refresh(dense_li, was_unprimed=was_unprimed)
+
+            if qc.reader.total_blocks > 0:
+                qc.dec_age[dense_li] += 1
 
             # Append private decode token to QueryDeltaCache (NEVER mutates NVMe!).
             prev_dk = qc.delta_k[dense_li]
@@ -3169,6 +3515,8 @@ class Qwen4HKVCudaEngine:
                 linear_layer_indices=hook_info["linear_indices"],
                 seen_tokens=total_blocks * self.config.block_size,
                 num_total_layers=hook_info["num_total_layers"],
+                session_cipher=self.store.session_cipher,
+                partition_id=writer.partition_id,
             )
             if self.config.enable_hot_state_bundle and total_blocks > 0:
                 self._write_hot_state_for_commit(
@@ -3329,7 +3677,12 @@ class Qwen4HKVCudaEngine:
 
         with writer:
             # Load parent's linear SSM state ONLY (never re-prefills unchanged files!).
-            parent_ckpt = load_ssm_checkpoint(parent_handle.ssm_checkpoint_path, map_location="cpu")
+            parent_ckpt = load_ssm_checkpoint(
+                parent_handle.ssm_checkpoint_path,
+                map_location="cpu",
+                session_cipher=self.store.session_cipher,
+                partition_id=parent_handle.partition_id,
+            )
             ssm_cache = restore_ssm_into_cache(
                 model,
                 parent_ckpt,
@@ -3377,6 +3730,8 @@ class Qwen4HKVCudaEngine:
                 linear_layer_indices=hook_info["linear_indices"],
                 seen_tokens=new_seen_tokens,
                 num_total_layers=hook_info["num_total_layers"],
+                session_cipher=self.store.session_cipher,
+                partition_id=writer.partition_id,
             )
             if self.config.enable_hot_state_bundle and (delta_start_blk + delta_blocks) > 0:
                 merged_pins: List[int] = []
@@ -3426,6 +3781,7 @@ class Qwen4HKVCudaEngine:
         device: Optional[torch.device] = None,
         decode_refresh_interval: Optional[int] = None,
         load_hot_pins: bool = True,
+        stagger_decode_refresh: Optional[bool] = None,
     ) -> QueryDeltaCache:
         """Open a private concurrency-safe `QueryDeltaCache` over an immutable partition."""
         hook_info = self.attach_hooks(model)
@@ -3434,6 +3790,11 @@ class Qwen4HKVCudaEngine:
             self.config.decode_refresh_interval
             if decode_refresh_interval is None
             else max(1, int(decode_refresh_interval))
+        )
+        eff_stagger = (
+            self.config.stagger_decode_refresh
+            if stagger_decode_refresh is None
+            else bool(stagger_decode_refresh)
         )
 
         if isinstance(handle_or_reader, ReaderHandle):
@@ -3444,7 +3805,12 @@ class Qwen4HKVCudaEngine:
             owns_reader = True
 
         try:
-            ckpt = load_ssm_checkpoint(reader.ssm_checkpoint_path, map_location="cpu")
+            ckpt = load_ssm_checkpoint(
+                reader.ssm_checkpoint_path,
+                map_location="cpu",
+                session_cipher=self.store.session_cipher,
+                partition_id=reader.partition_id,
+            )
             ssm_cache = restore_ssm_into_cache(
                 model,
                 ckpt,
@@ -3462,6 +3828,7 @@ class Qwen4HKVCudaEngine:
                 decode_refresh_interval=refresh,
                 device=dev,
                 owns_reader=owns_reader,
+                stagger_decode_refresh=eff_stagger,
             )
 
             # Preload strictly non-tombstoned attention-sink blocks + hot-pinned salience blocks
@@ -3618,23 +3985,32 @@ class Qwen4HKVCudaEngine:
             tok_t = torch.tensor([[int(token_id)]], dtype=torch.long, device=query_cache.device)
 
         query_cache.phase = "decode"
+        query_cache._current_step_refreshes = 0
         pos_offset = query_cache.current_pos_offset
         ctx = _ActiveRunContext(
             phase="decode",
             pos_offset=pos_offset,
             query_cache=query_cache,
         )
-        with self._run_context(ctx):
-            if query_cache.device.type == "cuda":
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        try:
+            with self._run_context(ctx):
+                if query_cache.device.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        logits, next_ssm = self._model_step(
+                            model, tok_t, past_key_values=query_cache.ssm_cache, pos_offset=pos_offset
+                        )
+                else:
                     logits, next_ssm = self._model_step(
                         model, tok_t, past_key_values=query_cache.ssm_cache, pos_offset=pos_offset
                     )
-            else:
-                logits, next_ssm = self._model_step(
-                    model, tok_t, past_key_values=query_cache.ssm_cache, pos_offset=pos_offset
+        finally:
+            if self.prefetcher is not None and not self.prefetcher.closed:
+                self.prefetcher.cancel_inflight(
+                    partition_id=query_cache.reader.partition_id,
+                    request_id=str(id(query_cache)),
                 )
 
+        query_cache.decode_refreshes_per_step.append(query_cache._current_step_refreshes)
         query_cache.ssm_cache = next_ssm
         query_cache.query_seen_tokens += 1
         query_cache.decode_step += 1
@@ -3651,6 +4027,7 @@ class Qwen4HKVCudaEngine:
         decode_refresh_interval: Optional[int] = None,
         device: Optional[torch.device] = None,
         load_hot_pins: bool = True,
+        stagger_decode_refresh: Optional[bool] = None,
     ) -> HKVGenerationResult:
         """End-to-end timed query_prefill + greedy decode with honest NVMe & VRAM telemetry."""
         dev = device if device is not None else _infer_model_device(model)
@@ -3666,6 +4043,7 @@ class Qwen4HKVCudaEngine:
             device=dev,
             decode_refresh_interval=eff_refresh,
             load_hot_pins=load_hot_pins,
+            stagger_decode_refresh=stagger_decode_refresh,
         ) as qc:
             qc.reset_io_telemetry()
             _sync_cuda_if_needed(dev)
@@ -3716,6 +4094,10 @@ class Qwen4HKVCudaEngine:
         return query_cache.memory_breakdown()
 
     def close(self) -> None:
+        if self.prefetcher is not None:
+            self.prefetcher.close()
+        if self._owns_page_cache and self.shared_page_cache is not None:
+            self.shared_page_cache.clear()
         if self._owns_store:
             self.store.close()
 
