@@ -1278,6 +1278,39 @@ class TestLivePyTorchToyQwen4DFlash2Parity(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_v132_bounded_dflash2_overlay_rewrites_max_pos_and_preserves_weights(self) -> None:
+        from hkv_cuda_l4 import build_bounded_dflash2_draft_overlay
+
+        with tempfile.TemporaryDirectory(prefix="hkv_v132_dflash_") as td:
+            src = Path(td) / "draft_src"
+            dst = Path(td) / "draft_128k"
+            src.mkdir()
+            (src / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["DFlashDraftModel"],
+                        "transformer_layer_config": {"max_position_embeddings": 1048576},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (src / "model.safetensors").write_bytes(b"weights")
+
+            overlay = build_bounded_dflash2_draft_overlay(
+                src, dst, max_position_embeddings=131072
+            )
+            self.assertEqual(overlay, dst)
+            patched = json.loads((dst / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                patched["transformer_layer_config"]["max_position_embeddings"], 131072
+            )
+            self.assertTrue((dst / "model.safetensors").is_symlink())
+
+            with self.assertRaises(ValueError):
+                build_bounded_dflash2_draft_overlay(
+                    src, Path(td) / "draft_bad", max_position_embeddings=2_000_000
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -10,7 +10,7 @@ Long-context inference breaks down on a simple physical constraint: attention me
 `hkv_cuda_l4` holds a 35B hybrid model (`Qwen4-35B-A3B-TableFree`) flat in memory and serves it fast on a single 48 GB NVIDIA L40S:
 
 - **Constant-VRAM NVMe L4 storage (`O_DIRECT`):** `0 B` of GPU memory per idle repository, `~109 MiB` flat active GPU state from `16K` to `133K` tokens, `0 B` permanent host RAM, and `O(|diff|)` file-aligned commit updates (`116×–220×` faster, `0%` stale ghosting).
-- **Single-L40S `128K` serving helpers (`vLLM v1`):** Bounded `128K` DFlash 2 RoPE overlays, HMAC-signed multi-tenant routing, and zero-fork 1-token static-prefix priming reaching **`1,371.65 tok/s` (`B=32`)** and **`169.2 ms` reading / `202.8 ms` blended `B=1` p50** with **`0.0 MiB`** cycle-2 VRAM drift.
+- **Single-L40S `128K` serving helpers (`vLLM v1`):** Bounded `128K` DFlash 2 RoPE overlays, `SupportsHMA` HMAC-signed multi-tenant routing, zero-thinking wire normalization, and zero-fork 1-token static-prefix priming reaching **`1,371.65 tok/s` (`B=32`)** and **`202.8 ms` `B=1` p50** with **`0.0 MiB`** cycle-2 VRAM drift.
 
 Built on the NVMe L4 paging design introduced in Ash Hart's MIT-licensed [HorizonKV (HKV)](https://github.com/ashhart/HKV). The earlier `hybrid_cls_v2/` package remains in the repository for backwards compatibility.
 
@@ -32,11 +32,11 @@ Think of the engine as a four-part office:
 Measured live on one 48 GB NVIDIA L40S (`Qwen4-35B-A3B-TableFree`, `131,072` context, `enable_thinking=False`, structured JSON outputs, `496/496` OK, `100%` schema-valid, `0` false holds, `0` errors).
 Receipt: [`benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json`](benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json).
 
-| Concurrency | FP8 baseline | `MXFP4` + `DFlash 2` + `ReplaySSM` | `+ 1-tok static prime` | Speedup vs. FP8 | Cache hits (`R` / `P`) |
+| Concurrency | FP8 baseline | `MXFP4` + `DFlash 2` + `ReplaySSM` | `+ 1-tok static prime` | Speedup vs. FP8 | Cached prompt tokens |
 |---|---:|---:|---:|---:|---|
-| **`B=1` p50** | `391.1 ms` | `238.9 ms` | **`202.8 ms`** *(Reading `169.2 ms`)* | **`1.93×`** | `5,632` (`89.0%` / `92.7%`) |
-| **`B=8`** | `248 tok/s` | `423.0 tok/s` | **`631.9 tok/s`** (`337.1 ms` p50) | **`2.55×`** | `11,264` (`89.5%` / `92.6%`) |
-| **`B=16`** | `341 tok/s` | `661.1 tok/s` | **`985.6 tok/s`** (`430.3 ms` p50) | **`2.89×`** | `22,528` (`89.4%` / `92.6%`) |
+| **`B=1` p50** | `391.1 ms` | `238.9 ms` | **`202.8 ms`** | **`1.93×`** | `5,632` (`89.0%–92.7%`) |
+| **`B=8`** | `248 tok/s` | `423.0 tok/s` | **`631.9 tok/s`** (`337.1 ms` p50) | **`2.55×`** | `11,264` (`89.5%–92.6%`) |
+| **`B=16`** | `341 tok/s` | `661.1 tok/s` | **`985.6 tok/s`** (`430.3 ms` p50) | **`2.89×`** | `22,528` (`89.4%–92.6%`) |
 | **`B=32` peak** | `391.7 tok/s` | `817.5 tok/s` | **`1,371.65 tok/s`** (`662.0 ms` p50) | **`3.50×`** | **`45,056 / 45,056` (`100%` oracle)** |
 | **`B=64`** | — | `771.7 tok/s` | **`1,071.6 tok/s`** | — | `58,496` |
 
@@ -133,33 +133,41 @@ child = engine.update_diff(
 )
 ```
 
-### Single-L40S `vLLM v1` Serving Helpers
+### `vLLM v1` Connector & Compatibility Helpers
 
 ```python
 import os
 from hkv_cuda_l4 import (
     build_bounded_dflash2_draft_overlay,
     build_static_prefix_prime_payload,
+    normalize_self_hosted_vllm_chat_request,
     sign_kv_transfer_params,
 )
 
+# 1. Bound stock 1M DFlash 2 draft MRoPE table to serving max_model_len (4,096 -> 128 MiB at 128K)
 overlay = build_bounded_dflash2_draft_overlay(
     "/models/RedHatAI--Qwen4-35B-A3B-speculator.dflash2",
     "/tmp/dflash2_overlay_131072",
     max_position_embeddings=131072,
 )
+
+# 2. Protect self-hosted vLLM 0.36.0rc1 against silent HIGH-thinking fallback
+safe_req = normalize_self_hosted_vllm_chat_request(chat_completion_payload)
+prime_req = build_static_prefix_prime_payload(safe_req)
+
+# 3. Signed NVMe L4 multi-tenant routing (SupportsHMA preserves all hybrid KV groups)
 kv_params = sign_kv_transfer_params(
     os.environ["HKV_HMAC_SECRET"].encode("utf-8"),
     tenant_id="org", repo_id="repo", commit_sha="sha-1",
 )
-prime_req = build_static_prefix_prime_payload(chat_completion_payload)
 ```
 
 ---
 
 ## Constraints
 
-- **Standalone PyTorch decode vs. `vLLM v1`:** Eager `transformers` decode with `decode_refresh_interval=1` is NVMe I/O bound (`2.2–3.3 tok/s`; `9.0–9.3 tok/s` at `ri=16`). Production interactive serving runs on compiled `vLLM v1` (`1,371.65 tok/s` `B=32`, `169–203 ms` `B=1`) paired with `HKV-CUDA-L4` for persistent `0 B`-idle-VRAM storage.
+- **Standalone PyTorch decode vs. `vLLM v1`:** Eager `transformers` decode with `decode_refresh_interval=1` is NVMe I/O bound (`2.2–3.3 tok/s`; `9.0–9.3 tok/s` at `ri=16`). Production interactive serving runs on compiled `vLLM v1` (`1,371.65 tok/s` `B=32`, `202.8 ms` `B=1`) paired with `HKV-CUDA-L4` for persistent `0 B`-idle-VRAM storage. Note: pinned `vLLM 0.36.0rc1` rejects `--use-replayssm` simultaneously with `--kv-transfer-config`, so keep ReplaySSM and `HKVvLLMConnector` (`SupportsHMA`) on separate worker pools.
+- **Self-hosted `vLLM 0.36.0rc1` thinking flag gotcha:** vLLM's Rust OpenAI frontend ignores OpenRouter's nested `{"reasoning": {"effort": "none"}}` and falls back to Qwen4's default high thinking effort unless top-level `"reasoning_effort": "none"` and/or `"chat_template_kwargs": {"enable_thinking": false}` is sent (`normalize_self_hosted_vllm_chat_request()` sets both and fails closed on conflicts).
 - **Online `MXFP4` qualification:** Online `MXFP4` Marlin routed experts free `14.06 GiB` of HBM on a 48 GB L40S, forming a distinct numerical baseline that should pass your task's blind evaluation suite before cutover; `FP8` Hybrid APC (`--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint`) stays available as a zero-quant-change fallback.
 - **MoE routing sensitivity:** On a 40-layer 256-expert NF4 MoE, symmetric `int8` KV quantization shifts occasional top-8 expert boundaries (`0.976–0.981` full-vocab cosine, `0.028–0.101` nats KL) while preserving `24/24` (`100%`) generated token parity. Dense non-MoE models reach `0.999995` cosine (`KL = 1e-6`).
 - **Model scope:** `hkv_cuda_l4` targets hybrid linear + sparse full-attention architectures (`Qwen4-35B-A3B` native `QSAIndexer`; JL fallback otherwise). The legacy `hybrid_cls_v2/` package, `paper.pdf`, and earlier receipts remain in the repository.

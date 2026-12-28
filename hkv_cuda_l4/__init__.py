@@ -148,6 +148,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "KVConnectorRole": (".vllm_v1_connector", "KVConnectorRole"),
     "KVConnectorMetadata": (".vllm_v1_connector", "KVConnectorMetadata"),
     "KVConnectorBase_V1": (".vllm_v1_connector", "KVConnectorBase_V1"),
+    "SupportsHMA": (".vllm_v1_connector", "SupportsHMA"),
     "VALID_CONNECTOR_MODES": (".vllm_v1_connector", "VALID_CONNECTOR_MODES"),
     "BatchRequestStatus": (".vllm_v1_connector", "BatchRequestStatus"),
     "HKVSessionKey": (".vllm_v1_connector", "HKVSessionKey"),
@@ -167,6 +168,10 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "build_static_prefix_prime_payload": (
         ".vllm_v1_connector",
         "build_static_prefix_prime_payload",
+    ),
+    "normalize_self_hosted_vllm_chat_request": (
+        ".vllm_v1_connector",
+        "normalize_self_hosted_vllm_chat_request",
     ),
     # shared_page_cache (v1.2.0 MFlashKV-inspired HMAC-isolated shared GPU page cache)
     "CachedPageKey": (".shared_page_cache", "CachedPageKey"),

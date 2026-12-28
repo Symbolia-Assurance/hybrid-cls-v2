@@ -1538,6 +1538,71 @@ class TestPagedRestorePrefixImmutability(unittest.TestCase):
                 }
             )
 
+    def test_v132_supports_hma_all_groups_and_self_hosted_vllm_no_thinking_normalizer(self) -> None:
+        from hkv_cuda_l4 import (
+            HKVCudaL4Config,
+            HKVvLLMConnector,
+            SupportsHMA,
+            build_static_prefix_prime_payload,
+            normalize_self_hosted_vllm_chat_request,
+        )
+
+        # 1. SupportsHMA + request_finished_all_groups preserves all 4 hybrid KV groups
+        self.assertTrue(issubclass(HKVvLLMConnector, SupportsHMA))
+        with tempfile.TemporaryDirectory(prefix="hkv_v132_hma_") as td:
+            cfg = HKVCudaL4Config.for_qwen4_35b(nvme_root=td, use_direct_io=False)
+            conn = HKVvLLMConnector(cfg)
+            try:
+                groups = ([1, 2], [10, 11], [20, 21], [30, 31])
+                delay, params = conn.request_finished_all_groups("req-hma-4", groups)
+                self.assertFalse(delay)
+                self.assertIsNone(params)
+                self.assertEqual(
+                    conn._last_finished_block_groups["req-hma-4"],
+                    ((1, 2), (10, 11), (20, 21), (30, 31)),
+                )
+                with self.assertRaises(ValueError):
+                    conn.request_finished_all_groups("req-hma-bad", "not-a-tuple")  # type: ignore[arg-type]
+            finally:
+                conn.close()
+
+        # 2. Self-hosted vLLM 0.36.0rc1 zero-thinking normalizer & prime forwarding
+        openrouter_payload = {
+            "model": "qwen/qwen4-35b-a3b",
+            "temperature": 0,
+            "max_tokens": 64,
+            "reasoning": {"effort": "none"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "REPO", "cache_control": {"type": "ephemeral"}},
+                        {"type": "text", "text": "CLAUSE"},
+                    ],
+                },
+            ],
+        }
+        norm = normalize_self_hosted_vllm_chat_request(openrouter_payload)
+        self.assertEqual(norm["reasoning_effort"], "none")
+        self.assertIs(norm["chat_template_kwargs"]["enable_thinking"], False)
+        self.assertNotIn("reasoning_effort", openrouter_payload)
+
+        primed = build_static_prefix_prime_payload(norm)
+        self.assertEqual(primed["reasoning_effort"], "none")
+        self.assertIs(primed["chat_template_kwargs"]["enable_thinking"], False)
+
+        for bad in (
+            dict(openrouter_payload, reasoning={"effort": "high"}),
+            dict(openrouter_payload, reasoning_effort="medium"),
+            dict(openrouter_payload, chat_template_kwargs={"enable_thinking": True}),
+        ):
+            with self.assertRaises(ValueError):
+                normalize_self_hosted_vllm_chat_request(bad)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1908,5 +1908,6 @@ __all__ = [
     "DFlash2SpeculativeDecoder",
     "verify_speculative_block_greedy",
     "build_vllm_dflash2_speculative_config",
+    "build_bounded_dflash2_draft_overlay",
     "load_dflash2_drafter",
 ]

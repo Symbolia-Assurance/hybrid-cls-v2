@@ -131,13 +131,28 @@ try:
         KVConnectorMetadata as _VLLMConnectorMetadata,
         KVConnectorRole as _VLLMConnectorRole,
     )
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # type: ignore[import-not-found]
+            SupportsHMA as _VLLMSupportsHMA,
+        )
+    except ImportError:
+        class _VLLMSupportsHMA:  # type: ignore[no-redef]
+            """Fallback HMA multi-group marker for vLLM builds without SupportsHMA."""
+
+            pass
 
     HAS_VLLM: bool = True
     KVConnectorRole = _VLLMConnectorRole
     KVConnectorMetadata = _VLLMConnectorMetadata
     KVConnectorBase_V1 = _VLLMConnectorBase_V1
+    SupportsHMA = _VLLMSupportsHMA
 except ImportError:
     HAS_VLLM = False
+
+    class SupportsHMA:  # type: ignore[no-redef]
+        """Pure-stdlib marker matching vLLM v1 ``SupportsHMA`` for hybrid multi-group KV connectors."""
+
+        pass
 
     class KVConnectorRole(enum.Enum):  # type: ignore[no-redef]
         """Role of a vLLM v1 KVConnector instance (scheduler or worker)."""
@@ -2034,9 +2049,63 @@ def build_static_prefix_prime_payload(
         "max_tokens": 1,
         "messages": primed_messages,
     }
-    for key in ("chat_template_kwargs", "reasoning", "provider", "kv_transfer_params"):
+    for key in (
+        "chat_template_kwargs",
+        "reasoning",
+        "reasoning_effort",
+        "provider",
+        "kv_transfer_params",
+    ):
         if key in payload and payload[key] is not None:
             out[key] = json.loads(json.dumps(payload[key]))
+    return out
+
+
+def normalize_self_hosted_vllm_chat_request(
+    payload: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Normalize an OpenAI/OpenRouter chat payload for self-hosted ``vLLM 0.36.0rc1`` Qwen4 serving.
+
+    Pinned self-hosted vLLM ``0.36.0rc1`` Rust frontend ignores OpenRouter's nested
+    ``{"reasoning": {"effort": "none"}}`` field and falls back to Qwen4's default
+    HIGH thinking effort unless top-level ``reasoning_effort="none"`` and/or
+    ``chat_template_kwargs.enable_thinking=False`` is present.
+
+    Deep-copies ``payload``, fails closed on any conflicting thinking control, and
+    stamps BOTH ``reasoning_effort="none"`` and ``chat_template_kwargs["enable_thinking"]=False``.
+    """
+    if not isinstance(payload, Mapping):
+        raise ValueError("request payload must be a mapping")
+
+    out: Dict[str, Any] = json.loads(json.dumps(dict(payload)))
+
+    reasoning = out.get("reasoning")
+    if reasoning is not None:
+        if not isinstance(reasoning, Mapping):
+            raise ValueError("reasoning must be an object when provided")
+        effort = reasoning.get("effort")
+        if effort != "none":
+            raise ValueError(f"reasoning.effort must be 'none', got {effort!r}")
+
+    reasoning_effort = out.get("reasoning_effort")
+    if reasoning_effort is not None and reasoning_effort != "none":
+        raise ValueError(
+            f"reasoning_effort must be 'none' for zero-thinking serving, got {reasoning_effort!r}"
+        )
+
+    raw_ct = out.get("chat_template_kwargs")
+    if raw_ct is None:
+        ct_kwargs: Dict[str, Any] = {}
+    elif isinstance(raw_ct, Mapping):
+        ct_kwargs = dict(raw_ct)
+        if "enable_thinking" in ct_kwargs and ct_kwargs["enable_thinking"] is not False:
+            raise ValueError("chat_template_kwargs.enable_thinking must be False")
+    else:
+        raise ValueError("chat_template_kwargs must be an object when provided")
+
+    ct_kwargs["enable_thinking"] = False
+    out["chat_template_kwargs"] = ct_kwargs
+    out["reasoning_effort"] = "none"
     return out
 
 
@@ -2174,8 +2243,8 @@ def _is_torch_tensor(obj: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
-class HKVvLLMConnector(KVConnectorBase_V1):
-    """Production vLLM v1 ``KVConnectorBase_V1`` adapter for ``hkv_cuda_l4`` v1.1.0.
+class HKVvLLMConnector(KVConnectorBase_V1, SupportsHMA):
+    """Production vLLM v1 ``KVConnectorBase_V1`` + ``SupportsHMA`` adapter for ``hkv_cuda_l4``.
 
     Supports both:
       - Standalone instantiation: ``HKVvLLMConnector(HKVvLLMConnectorConfig(...))``
@@ -2888,6 +2957,34 @@ class HKVvLLMConnector(KVConnectorBase_V1):
         """Release open FDs and active-reader pin refs cleanly when a request finishes."""
         del block_ids
         req_id = _extract_request_id(request)
+        self.get_finished({req_id})
+        return False, None
+
+    def request_finished_all_groups(
+        self,
+        request: Any,
+        block_ids: Tuple[List[int], ...],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Hybrid-model ``SupportsHMA`` completion hook preserving all KV cache groups.
+
+        Hybrid 3:1 GDN+QSA architectures (such as ``Qwen4-35B-A3B``) allocate distinct
+        block-ID groups per attention/recurrent cache spec. Implementing ``SupportsHMA``
+        and ``request_finished_all_groups`` prevents vLLM v1's HMA coordinator from
+        silently discarding non-primary cache groups on completion.
+        """
+        if not isinstance(block_ids, (tuple, list)):
+            raise ValueError(
+                f"block_ids must be a tuple/list of per-group block-ID lists, got {type(block_ids).__name__}"
+            )
+        groups: Tuple[Tuple[int, ...], ...] = tuple(
+            tuple(int(b) for b in grp) for grp in block_ids
+        )
+        req_id = _extract_request_id(request)
+        with self._lock:
+            self._last_finished_block_groups: Dict[str, Tuple[Tuple[int, ...], ...]] = getattr(
+                self, "_last_finished_block_groups", {}
+            )
+            self._last_finished_block_groups[req_id] = groups
         self.get_finished({req_id})
         return False, None
 
@@ -4418,6 +4515,7 @@ __all__ = [
     "KVConnectorRole",
     "KVConnectorMetadata",
     "KVConnectorBase_V1",
+    "SupportsHMA",
     "VALID_CONNECTOR_MODES",
     "BatchRequestStatus",
     "HKVSessionKey",
@@ -4432,5 +4530,9 @@ __all__ = [
     "HKVConnectorTelemetry",
     "HKVvLLMConnector",
     "compute_session_key",
+    "sign_kv_transfer_params",
+    "verify_kv_transfer_params_auth",
+    "build_static_prefix_prime_payload",
+    "normalize_self_hosted_vllm_chat_request",
     "build_vllm_dflash2_speculative_config",
 ]
