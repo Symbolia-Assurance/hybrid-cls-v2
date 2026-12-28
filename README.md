@@ -113,6 +113,20 @@ Built and adversarially verified (`108` tests in `tests/` + `15` tests in `hybri
   - **Issue `#14` (`hybrid_cls_v2/engine.py`):** Upgraded `CLSV2Register` wire format (`v2`) so `_compute_isolation_tag` authenticates the full header, all 5 length-prefixed blobs (`repo_blob`, `cfg_blob`, `meta_blob`, `neo_blob`, `hip_blob`), and enforces HMAC verification strictly *before* parsing any JSON or constructing `CLSV2Config`.
 - **Bounded-RoPE DFlash 2 Draft Overlay (`speculative_dflash.py`):** Added `build_bounded_dflash2_draft_overlay()` to cap the stock `1,048,576`-position DFlash 2 MRoPE draft table down to the served `max_model_len` (cutting draft RoPE memory from `4,096 MiB` → `64–256 MiB`, `16×–64×` smaller) with fail-closed `max_position_embeddings >= max_model_len` enforcement — enabling single-L40S `128K` `Qwen4-35B-A3B` serving with Online `MXFP4` Marlin + `DFlash 2 (K=7)` + Triton `ReplaySSM` + FULL CUDA graphs (`238.9 ms` `B=1` p50, `817.5 tok/s` at `B=32`, `18.19 GiB` KV cache).
 
+### 7. `v1.3.1` Zero-Fork Hybrid-SSM Static-Prefix Priming (`1,371.65 tok/s` Live on 1× L40S) & BF16 Tensor-Core Prefill
+
+Built and verified live on a single 48 GB NVIDIA L40S (`109` tests in `tests/` + `15` tests in `hybrid_cls_v2/tests/` = `124/124` PASS, `scripts/verify_receipts.py` `73/73` cells PASS):
+
+- **Zero-vLLM-Fork 1-Token Static-Prefix Priming (`build_static_prefix_prime_payload()` in `vllm_v1_connector.py`):**
+  - On hybrid DeltaNet/Mamba models (`Qwen4-35B-A3B`), stock vLLM publishes a recurrent prefix checkpoint only at `floor((total_prompt_tokens - 1) / 64) * 64`. Whenever a dynamic per-query suffix crosses the next 64-token boundary, that checkpoint includes dynamic tokens — causing sibling queries over the same static document/repo to miss the recurrent cache (`0%` hit rate).
+  - Sending **one `max_tokens=1` static-prefix prime** containing only the `cache_control`-marked static prefix aligns stock vLLM's recurrent + QSA + DFlash checkpoint to the exact end of the static prefix — **zero vLLM source patches, zero soundness risk, strict per-tenant isolation**.
+  - **Live 48 GB L40S receipt (`Qwen4-35B-A3B-TableFree`, stock vLLM `0.36.0rc1`, Online `MXFP4` Marlin + `FP8` linears + bounded `128K` `DFlash 2 (K=7)` + Triton `ReplaySSM` + FULL CUDA graphs; [`benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json`](benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json)):**
+    - **`B=1` p50:** **`202.81 ms`** blended (**`169.19 ms`** reading compiler / `225.63 ms` proof-tree verdict — down from `391.06 ms` FP8 baseline, **`1.93×–2.31×` faster**).
+    - **`B=32` peak throughput:** **`1,371.65 tok/s`** (`662.02 ms` p50, **`+67.8%`** over unprimed `817.49 tok/s`, **`3.50×`** over `391.75 tok/s` FP8 baseline, **`45,056 / 45,056` = `100.0%`** of the theoretical 64-aligned cache oracle).
+    - **2-cycle VRAM soak (`496/496` OK, `100%` schema-valid, `0` false holds, `0` errors):** **`0.0 MiB` cycle-2 VRAM drift** (`42,001.0 → 42,001.0 MiB` across all 248 cycle-2 requests `B=1..64`), plus a matched same-server A/B (`c1` primed `1,371.65 tok/s` vs. `c2` post-eviction unprimed `836.98 tok/s` = **`1.64×`** controlled gain).
+- **Live L40S BF16 Tensor-Core Disjoint Online-Softmax Prefill Receipt ([`benchmarks/results/l40s_hkv_cuda_v131_results.json`](benchmarks/results/l40s_hkv_cuda_v131_results.json)):**
+  - Verified live on 48 GB L40S (`103` Linux CUDA + Triton 3.9.0 tests passing in `90.5 s`): `16.6K` prefill `8.4 s → 7.4 s` (`-11%`), `33.3K` `28.6 s → 22.1 s` (`-23%`), `66.6K` `92.2 s → 72.7 s` (`-21%`), `133.3K` `323.3 s → 264.6 s` (**`-58.7 s`**), flat **`109.1–109.8 MiB`** active GPU state, `0` tombstoned selected, `0` cross-tenant bleeds, `0` false holds.
+
 ---
 
 ## Quickstart (CPU, `< 5 s`)
@@ -192,6 +206,8 @@ child = engine.update_diff(
 
 ## Raw Receipts & Docs
 
+- [`benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json`](benchmarks/results/l40s_vllm_mxfp4_dflash2_prime_v131_results.json) — `v1.3.1` live 48 GB L40S `Qwen4-35B-A3B` `128K` Online `MXFP4` Marlin + `DFlash 2 (K=7)` + Triton `ReplaySSM` + zero-fork static-prefix prime & 2-cycle VRAM soak (`1,371.65 tok/s` `B=32`, `169.19 ms` reading `B=1`, `45,056/45,056` oracle cache hits, `0.0 MiB` cycle-2 VRAM drift)
+- [`benchmarks/results/l40s_hkv_cuda_v131_results.json`](benchmarks/results/l40s_hkv_cuda_v131_results.json) — `v1.3.1` live 48 GB L40S `Qwen4-35B-A3B` BF16 Tensor-Core disjoint online-softmax prefill 4-suite `O_DIRECT` NVMe receipt (`133.3K` prefill `-58.7 s`, `33K/66K` `-21% to -23%`, flat `109.8 MiB` GPU state)
 - [`benchmarks/results/l40s_hkv_cuda_v130_results.json`](benchmarks/results/l40s_hkv_cuda_v130_results.json) — `v1.3.0` live 48 GB L40S `Qwen4-35B-A3B` 4-suite `O_DIRECT` NVMe receipt (`2.68×` faster `133K` `ri=1` decode, `0 B` RSS drift, `420.3 ms` `65K update_diff()`, `0` cross-tenant bleeds)
 - [`benchmarks/results/l40s_hkv_cuda_v100_results.json`](benchmarks/results/l40s_hkv_cuda_v100_results.json) — `v1.0.0` live 48 GB L40S `Qwen4-35B-A3B` 4-suite `O_DIRECT` NVMe receipt (verified cell-by-cell by `scripts/verify_receipts.py`)
 - [`benchmarks/results/l40s_hkv_cuda_v120_results.json`](benchmarks/results/l40s_hkv_cuda_v120_results.json) — `v1.2.0` live 48 GB L40S `Qwen4-35B-A3B` CUDA + Triton 3.9.0 4-suite `O_DIRECT` NVMe receipt (`hot_state.bin` `1,480 → 1` read open)

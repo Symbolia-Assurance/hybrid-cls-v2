@@ -1492,6 +1492,52 @@ class TestPagedRestorePrefixImmutability(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_build_static_prefix_prime_payload_preserves_signed_kv_params_and_fails_closed(self) -> None:
+        from hkv_cuda_l4 import build_static_prefix_prime_payload, sign_kv_transfer_params
+
+        secret = b"v131-static-prefix-prime-test-key-32b"
+        signed_kv = sign_kv_transfer_params(
+            secret, tenant_id="t1", repo_id="r1", commit_sha="sha-1"
+        )
+        req_payload = {
+            "model": "qwen/qwen4-35b-a3b",
+            "temperature": 0,
+            "max_tokens": 64,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {}}},
+            "kv_transfer_params": signed_kv,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "STATIC_REPO_CONTEXT\n", "cache_control": {"type": "ephemeral"}},
+                        {"type": "text", "text": "DYNAMIC_CLAUSE"},
+                    ],
+                },
+            ],
+        }
+        primed = build_static_prefix_prime_payload(req_payload)
+        self.assertEqual(primed["max_tokens"], 1)
+        self.assertNotIn("response_format", primed)
+        self.assertEqual(primed["kv_transfer_params"], signed_kv)
+        self.assertEqual(len(primed["messages"][1]["content"]), 1)
+        self.assertEqual(primed["messages"][1]["content"][0]["text"], "STATIC_REPO_CONTEXT\n")
+
+        trimmed = build_static_prefix_prime_payload(req_payload, trim_tail_chars=8)
+        self.assertEqual(trimmed["messages"][1]["content"][0]["text"], "STATIC_REPO_")
+
+        with self.assertRaises(ValueError):
+            build_static_prefix_prime_payload(
+                {
+                    "model": "qwen/qwen4-35b-a3b",
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "no-cache"}]}],
+                }
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

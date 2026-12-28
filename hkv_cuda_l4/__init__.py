@@ -164,6 +164,10 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "compute_session_key": (".vllm_v1_connector", "compute_session_key"),
     "sign_kv_transfer_params": (".vllm_v1_connector", "sign_kv_transfer_params"),
     "verify_kv_transfer_params_auth": (".vllm_v1_connector", "verify_kv_transfer_params_auth"),
+    "build_static_prefix_prime_payload": (
+        ".vllm_v1_connector",
+        "build_static_prefix_prime_payload",
+    ),
     # shared_page_cache (v1.2.0 MFlashKV-inspired HMAC-isolated shared GPU page cache)
     "CachedPageKey": (".shared_page_cache", "CachedPageKey"),
     "PageCacheBudgetError": (".shared_page_cache", "PageCacheBudgetError"),
